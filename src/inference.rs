@@ -1106,6 +1106,7 @@ fn rotate_image(rgb_data: &[u8], width: u32, height: u32, angle: u32) -> Option<
 
 /// Detect document orientation using PP-LCNet model (0°, 90°, 180°, 270°)
 /// Returns the rotation angle needed to correct the document
+#[cfg(feature = "inference-onnx")]
 fn detect_document_orientation(
     img: &image::DynamicImage,
     ori_session: &std::sync::Arc<std::sync::Mutex<ort::session::Session>>,
@@ -1175,6 +1176,7 @@ fn detect_document_orientation(
 
 /// Detect text line orientation using PP-LCNet model (0° vs 180°)
 /// Returns true if 180° rotation is needed
+#[cfg(feature = "inference-onnx")]
 fn detect_textline_orientation(
     crop_rgb: &[u8],
     width: u32,
@@ -1391,6 +1393,7 @@ struct TextLine {
 /// 
 /// Takes raw RGB pixel data of a text crop, resizes to recognition input size,
 /// creates ONNX input tensor, runs inference, and decodes CTC output.
+#[cfg(feature = "inference-onnx")]
 fn recognize_text_crop(
     crop_rgb: &[u8],
     crop_width: u32,
@@ -2213,6 +2216,7 @@ pub mod worker {
         /// Whether worker is running
         running: std::sync::atomic::AtomicBool,
         /// Per-model ONNX Runtime session cache (model_name -> Session)
+        #[cfg(feature = "inference-onnx")]
         session_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<ort::session::Session>>>>>,
     }
 
@@ -2230,6 +2234,7 @@ pub mod worker {
                 secret_key,
                 blob_store,
                 running: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "inference-onnx")]
                 session_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             }
         }
@@ -2311,16 +2316,22 @@ pub mod worker {
             }
         }
 
-        /// Execute full OCR pipeline using ocr-rs (MNN-based PaddleOCR v5)
-        /// 
-        /// Uses ocr-rs which provides:
-        /// 1. Det - DBNet text detection (MNN)
-        /// 2. Rec - CRNN text recognition with CTC decoding (MNN)
+        /// Execute full OCR pipeline using ocr-rs (legacy MNN-based PaddleOCR v5)
         async fn execute_combined_ocr(
             &self,
             input_uri: &str,
             job: &InferenceJob,
         ) -> Result<String> {
+            #[cfg(not(feature = "legacy-mnn-ocr"))]
+            {
+                let _ = (input_uri, job);
+                return Err(InferenceError::ExecutionFailed(
+                    "Legacy MNN OCR requires the `legacy-mnn-ocr` feature; use PP-OCRv5/v6 NCNN endpoint (/v1/ocr) instead".to_string(),
+                ));
+            }
+
+            #[cfg(feature = "legacy-mnn-ocr")]
+            {
             use ocr_rs::OcrEngine;
             
             info!(job_id = %job.job_id, "🔤 Starting OCR pipeline using ocr-rs (MNN)");
@@ -2448,12 +2459,27 @@ pub mod worker {
             
             let temp_result = InferenceResult::success(job.job_id.clone(), self.node_id, String::new(), 0);
             self.store_blob_with_metadata(&job.job_id, output_json, &temp_result).await
+            }
         }
 
+
+        #[cfg(not(feature = "inference-onnx"))]
+        async fn execute_tflite_inference(
+            &self,
+            _model_path: &PathBuf,
+            _input_uri: &str,
+            job: &InferenceJob,
+        ) -> Result<String> {
+            Err(InferenceError::ExecutionFailed(format!(
+                "ONNX inference for model '{}' requires the `inference-onnx` Cargo feature",
+                job.model_name
+            )))
+        }
 
         /// Execute ONNX inference using ONNX Runtime (ort)
         ///
         /// Loads the model, processes input, runs inference, and returns output URI.
+        #[cfg(feature = "inference-onnx")]
         async fn execute_tflite_inference(
             &self,
             model_path: &PathBuf,
@@ -2841,6 +2867,7 @@ pub mod worker {
         }
 
         /// Process ONNX Runtime outputs and convert to JSON
+        #[cfg(feature = "inference-onnx")]
         fn process_ort_outputs(
             &self,
             outputs: &ort::session::output::SessionOutputs<'_>,

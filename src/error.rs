@@ -57,6 +57,12 @@ pub enum DbError {
     
     #[error("Operation timed out: {0}")]
     TimeoutError(String),
+
+    #[error("Not found: {0}")]
+    NotFound(String),
+
+    #[error("Invalid operation: {0}")]
+    InvalidOperation(String),
 }
 
 impl DbError {
@@ -92,5 +98,11 @@ impl From<std::io::Error> for DbError {
 impl From<serde_json::Error> for DbError {
     fn from(err: serde_json::Error) -> Self {
         DbError::InvalidData(format!("JSON error: {}", err))
+    }
+}
+
+impl From<sled::Error> for DbError {
+    fn from(err: sled::Error) -> Self {
+        DbError::StorageError(err.to_string())
     }
 }

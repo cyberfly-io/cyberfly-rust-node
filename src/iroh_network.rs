@@ -174,12 +174,14 @@ pub struct IrohNetwork {
     latency_topic: TopicId,  // Topic for fetch-latency-request
     inference_jobs_topic: TopicId,  // Topic for inference job distribution
     inference_results_topic: TopicId,  // Topic for inference results
+    compute_ads_topic: TopicId,  // Topic for signed compute & inference advertisements
     // Senders for broadcasting (set after subscribing)
     data_sender: Option<Arc<Mutex<GossipSender>>>,
     sync_sender: Option<Arc<Mutex<GossipSender>>>,  // Sync topic sender
     latency_sender: Option<Arc<Mutex<GossipSender>>>,  // Latency topic sender
     inference_jobs_sender: Option<Arc<Mutex<GossipSender>>>,  // Inference jobs topic sender
     inference_results_sender: Option<Arc<Mutex<GossipSender>>>,  // Inference results topic sender
+    compute_ads_sender: Option<Arc<Mutex<GossipSender>>>,  // Compute ads topic sender
     // Improved gossip discovery (postcard serialization + ed25519 signatures)
     improved_discovery_peers: Arc<dashmap::DashMap<EndpointId, PeerInfo>>,
     // Peer tracking with addresses - stores peers seen in gossip messages
@@ -197,6 +199,10 @@ pub struct IrohNetwork {
     peer_backoff: Arc<dashmap::DashMap<EndpointId, (u32, chrono::DateTime<chrono::Utc>)>>,
     // Optional InferenceScheduler for AI inference job coordination
     inference_scheduler: Option<Arc<crate::inference::InferenceScheduler>>,
+    // Optional DistributedScheduler for signed compute/inference peer capability directory
+    distributed_scheduler: Option<Arc<crate::distributed_scheduler::DistributedScheduler>>,
+    // Optional live local advertisement template updated by this node
+    local_compute_ad: Option<Arc<tokio::sync::RwLock<Option<crate::distributed_scheduler::NodeAdvertisement>>>>,
 }
 
 impl IrohNetwork {
@@ -272,6 +278,16 @@ impl IrohNetwork {
         self.inference_scheduler = Some(scheduler);
     }
 
+    /// Attach DistributedScheduler for signed compute/inference capability advertisements
+    pub fn attach_distributed_scheduler(
+        &mut self,
+        scheduler: Arc<crate::distributed_scheduler::DistributedScheduler>,
+        local_ad: Arc<tokio::sync::RwLock<Option<crate::distributed_scheduler::NodeAdvertisement>>>,
+    ) {
+        self.distributed_scheduler = Some(scheduler);
+        self.local_compute_ad = Some(local_ad);
+    }
+
     /// Get the inference results sender for broadcasting results via gossip
     pub fn inference_results_sender(&self) -> Option<Arc<Mutex<GossipSender>>> {
         self.inference_results_sender.clone()
@@ -320,6 +336,9 @@ impl IrohNetwork {
         let inference_jobs_topic = TopicId::from_bytes(*b"cyberfly-inference-jobs-v1-0000!");
         // Inference results topic
         let inference_results_topic = TopicId::from_bytes(*b"cyberfly-inference-results-v1!!!");
+        // Distributed compute & inference capability advertisement topic
+        let compute_ads_topic =
+            TopicId::from_bytes(crate::distributed_scheduler::CYBERFLY_COMPUTE_ADS_TOPIC_BYTES);
         
         // Parse bootstrap peers (includes hardcoded peer, filtered by local node_id)
         let bootstrap_peers = Self::parse_bootstrap_peers(&bootstrap_peer_strings, node_id);
@@ -343,11 +362,13 @@ impl IrohNetwork {
             latency_topic,
             inference_jobs_topic,
             inference_results_topic,
+            compute_ads_topic,
             data_sender: None,
             sync_sender: None,
             latency_sender: None,
             inference_jobs_sender: None,
             inference_results_sender: None,
+            compute_ads_sender: None,
             improved_discovery_peers: Arc::new(dashmap::DashMap::new()),
             discovered_peers: Arc::new(dashmap::DashMap::new()),
             peer_announcement_cache: Arc::new(dashmap::DashMap::new()),
@@ -356,6 +377,8 @@ impl IrohNetwork {
             resilience: None,
             peer_backoff: Arc::new(dashmap::DashMap::new()),
             inference_scheduler: None,
+            distributed_scheduler: None,
+            local_compute_ad: None,
         }
     }
 
@@ -828,6 +851,13 @@ impl IrohNetwork {
         self.inference_results_sender = Some(Arc::new(Mutex::new(inference_results_sender)));
         tracing::info!("✓ Subscribed to inference-results topic");
 
+        // Subscribe to distributed compute & inference capability advertisements topic
+        let compute_ads_topic = self.gossip.subscribe(self.compute_ads_topic, bootstrap_peers.clone()).await?;
+        let (compute_ads_sender, compute_ads_receiver) = compute_ads_topic.split();
+        let compute_ads_sender = Arc::new(Mutex::new(compute_ads_sender));
+        self.compute_ads_sender = Some(compute_ads_sender.clone());
+        tracing::info!("✓ Subscribed to cyberfly-compute-ads topic");
+
         // Initialize unified gossip discovery (postcard + ed25519 signatures)
         // This is the only discovery mechanism - simple and secure
         let (mut improved_sender, mut improved_receiver) = GossipDiscoveryBuilder::new()
@@ -905,6 +935,39 @@ impl IrohNetwork {
         let node_id = self.node_id;
         let secret_key = self.endpoint.secret_key().clone();
         let inference_scheduler = self.inference_scheduler.clone();
+        let distributed_scheduler = self.distributed_scheduler.clone();
+
+        // Periodically publish signed local compute/AI capability advertisements over gossip
+        if let Some(ref local_ad_lock) = self.local_compute_ad {
+            let local_ad_lock = Arc::clone(local_ad_lock);
+            let ads_sender = Arc::clone(&compute_ads_sender);
+            let dist_sched = distributed_scheduler.clone();
+            let sk_bytes = secret_key.to_bytes();
+            let signing_key = ed25519_dalek::SigningKey::from_bytes(&sk_bytes);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+                let mut seq: u64 = 1;
+                loop {
+                    interval.tick().await;
+                    let maybe_ad = local_ad_lock.read().await.clone();
+                    if let Some(mut ad) = maybe_ad {
+                        ad.timestamp_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                        ad.sequence_no = seq;
+                        seq = seq.saturating_add(1);
+                        if let Some(ref sched) = dist_sched {
+                            let _ = sched.ingest_verified_advertisement(ad.clone());
+                            let peers_n = sched.snapshot_peers(ad.timestamp_ms).len();
+                            crate::metrics::DISTRIBUTED_ADVERTISED_PEERS.set(peers_n as i64);
+                        }
+                        if let Ok(signed) = crate::distributed_scheduler::SignedAdvertisement::sign(&signing_key, &ad) {
+                            if let Ok(encoded) = postcard::to_stdvec(&signed) {
+                                let _ = ads_sender.lock().await.broadcast(encoded.into()).await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         // Start discovery sender task
         let discovery_node = DiscoveryNode {
@@ -1156,6 +1219,7 @@ impl IrohNetwork {
         let mut latency_stream = latency_receiver;
         let mut inference_jobs_stream = inference_jobs_receiver;
         let mut inference_results_stream = inference_results_receiver;
+        let mut compute_ads_stream = compute_ads_receiver;
         
         // Heartbeat interval to prove the event loop is alive
         let mut heartbeat_interval = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -1289,6 +1353,45 @@ impl IrohNetwork {
                         }
                         None => {
                             tracing::warn!("Inference-results stream ended");
+                        }
+                    }
+                }
+
+                // Handle signed compute & inference capability advertisements
+                event_result = compute_ads_stream.next() => {
+                    ops_since_yield += 1;
+                    match event_result {
+                        Some(Ok(GossipEvent::Received(msg))) => {
+                            let from = msg.delivered_from;
+                            if from != node_id {
+                                discovered_peers
+                                    .entry(from)
+                                    .and_modify(|(ts, _addr)| *ts = chrono::Utc::now())
+                                    .or_insert((chrono::Utc::now(), None));
+                                if let Some(ref sched) = distributed_scheduler {
+                                    match postcard::from_bytes::<crate::distributed_scheduler::SignedAdvertisement>(&msg.content) {
+                                        Ok(signed) => {
+                                            let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                                            if let Err(e) = sched.ingest_signed_advertisement(&signed, now_ms) {
+                                                tracing::warn!("Rejected invalid compute advertisement from {}: {}", from, e);
+                                            } else {
+                                                let active_peers = sched.snapshot_peers(now_ms).len();
+                                                crate::metrics::DISTRIBUTED_ADVERTISED_PEERS.set(active_peers as i64);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tracing::debug!("Malformed compute ad envelope from {}: {}", from, e);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => {
+                            tracing::error!("Error reading compute-ads stream: {}", e);
+                        }
+                        None => {
+                            tracing::warn!("Compute-ads stream ended");
                         }
                     }
                 }

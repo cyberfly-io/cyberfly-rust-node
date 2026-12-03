@@ -1,0 +1,214 @@
+//! Durable, idempotent usage metering and Ed25519 signed receipt generation.
+
+use crate::error::DbError;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sled::Db;
+
+const USAGE_TREE: &str = "compute_usage_ledger_v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeteredServiceKind {
+    Llm,
+    Embedding,
+    Ocr,
+    Tts,
+    ComputeVm,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageRecord {
+    pub usage_id: String,
+    pub request_id: String,
+    pub lease_id: Option<String>,
+    pub tenant_id: String,
+    pub worker_node_id: String,
+    pub model_id: Option<String>,
+    pub service_kind: MeteredServiceKind,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub ocr_pages: u32,
+    pub tts_chars: u64,
+    pub audio_duration_ms: u64,
+    pub vm_vcpu_secs: f64,
+    pub compute_latency_ms: u64,
+    pub cost_units: f64,
+    pub currency: String,
+    pub created_at_ms: u64,
+    pub signature_hex: Option<String>,
+    pub signer_pubkey_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageAggregateSummary {
+    pub total_records: u64,
+    pub total_tokens: u64,
+    pub total_ocr_pages: u64,
+    pub total_tts_chars: u64,
+    pub total_vm_vcpu_secs: f64,
+    pub total_cost_units: f64,
+    pub currency: String,
+}
+
+/// Durable Sled-backed ledger recording signed, idempotent compute & AI inference usage receipts.
+pub struct MeteringLedger {
+    db: Db,
+    currency: String,
+}
+
+impl MeteringLedger {
+    pub fn open(db: Db, currency: impl Into<String>) -> Self {
+        Self {
+            db,
+            currency: currency.into(),
+        }
+    }
+
+    pub fn sign_record(record: &mut UsageRecord, signing_key: &SigningKey) -> Result<(), DbError> {
+        let mut canonical = record.clone();
+        canonical.signature_hex = None;
+        canonical.signer_pubkey_hex = Some(hex::encode(signing_key.verifying_key().to_bytes()));
+        let bytes = serde_json::to_vec(&canonical)?;
+        let sig = signing_key.sign(&bytes);
+        record.signer_pubkey_hex = canonical.signer_pubkey_hex;
+        record.signature_hex = Some(hex::encode(sig.to_bytes()));
+        Ok(())
+    }
+
+    pub fn verify_record_signature(record: &UsageRecord) -> Result<(), DbError> {
+        let pk_hex = record
+            .signer_pubkey_hex
+            .as_deref()
+            .ok_or_else(|| DbError::SignatureError("Usage receipt missing signer pubkey".into()))?;
+        let sig_hex = record
+            .signature_hex
+            .as_deref()
+            .ok_or_else(|| DbError::SignatureError("Usage receipt missing signature".into()))?;
+        let pk_arr: [u8; 32] = hex::decode(pk_hex)
+            .map_err(|e| DbError::SignatureError(e.to_string()))?
+            .try_into()
+            .map_err(|_| DbError::SignatureError("Pubkey must be 32 bytes".into()))?;
+        let sig_arr: [u8; 64] = hex::decode(sig_hex)
+            .map_err(|e| DbError::SignatureError(e.to_string()))?
+            .try_into()
+            .map_err(|_| DbError::SignatureError("Signature must be 64 bytes".into()))?;
+
+        let vk = VerifyingKey::from_bytes(&pk_arr)
+            .map_err(|e| DbError::SignatureError(e.to_string()))?;
+        let sig = Signature::from_bytes(&sig_arr);
+
+        let mut canonical = record.clone();
+        canonical.signature_hex = None;
+        let payload = serde_json::to_vec(&canonical)?;
+        vk.verify(&payload, &sig)
+            .map_err(|e| DbError::SignatureError(format!("Usage receipt signature invalid: {}", e)))
+    }
+
+    /// Persist a usage record idempotently keyed by `request_id` (prevents duplicate billing on retries).
+    pub fn record_idempotent(
+        &self,
+        mut record: UsageRecord,
+        signing_key: &SigningKey,
+    ) -> Result<UsageRecord, DbError> {
+        let tree = self.db.open_tree(USAGE_TREE)?;
+        if let Some(existing) = tree.get(record.request_id.as_bytes())? {
+            let parsed: UsageRecord = serde_json::from_slice(&existing)?;
+            return Ok(parsed);
+        }
+        if record.currency.is_empty() {
+            record.currency = self.currency.clone();
+        }
+        Self::sign_record(&mut record, signing_key)?;
+        tree.insert(record.request_id.as_bytes(), serde_json::to_vec(&record)?)?;
+        Ok(record)
+    }
+
+    pub fn get_by_request_id(&self, request_id: &str) -> Result<Option<UsageRecord>, DbError> {
+        let tree = self.db.open_tree(USAGE_TREE)?;
+        match tree.get(request_id.as_bytes())? {
+            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn summarize(&self, tenant_filter: Option<&str>) -> Result<(UsageAggregateSummary, Vec<UsageRecord>), DbError> {
+        let tree = self.db.open_tree(USAGE_TREE)?;
+        let mut summary = UsageAggregateSummary {
+            currency: self.currency.clone(),
+            ..Default::default()
+        };
+        let mut recent = Vec::new();
+        for item in tree.iter() {
+            let (_k, v) = item?;
+            let rec: UsageRecord = serde_json::from_slice(&v)?;
+            if let Some(t) = tenant_filter {
+                if rec.tenant_id != t {
+                    continue;
+                }
+            }
+            summary.total_records += 1;
+            summary.total_tokens = summary.total_tokens.saturating_add(rec.total_tokens);
+            summary.total_ocr_pages = summary.total_ocr_pages.saturating_add(rec.ocr_pages as u64);
+            summary.total_tts_chars = summary.total_tts_chars.saturating_add(rec.tts_chars);
+            summary.total_vm_vcpu_secs += rec.vm_vcpu_secs;
+            summary.total_cost_units += rec.cost_units;
+            if recent.len() < 100 {
+                recent.push(rec);
+            }
+        }
+        Ok((summary, recent))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_idempotent_signed_usage_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = sled::open(dir.path().join("usage_db")).unwrap();
+        let ledger = MeteringLedger::open(db, "CFLY-u");
+        let mut kb = [0u8; 32];
+        rand::fill(&mut kb);
+        let sk = SigningKey::from_bytes(&kb);
+
+        let rec = UsageRecord {
+            usage_id: "u1".into(),
+            request_id: "req-dup-check".into(),
+            lease_id: None,
+            tenant_id: "t1".into(),
+            worker_node_id: "node1".into(),
+            model_id: Some("gemma-4-e4b-it-qat".into()),
+            service_kind: MeteredServiceKind::Llm,
+            prompt_tokens: 100,
+            completion_tokens: 50,
+            total_tokens: 150,
+            ocr_pages: 0,
+            tts_chars: 0,
+            audio_duration_ms: 0,
+            vm_vcpu_secs: 0.0,
+            compute_latency_ms: 320,
+            cost_units: 0.15,
+            currency: "CFLY-u".into(),
+            created_at_ms: 1000,
+            signature_hex: None,
+            signer_pubkey_hex: None,
+        };
+
+        let first = ledger.record_idempotent(rec.clone(), &sk).unwrap();
+        MeteringLedger::verify_record_signature(&first).unwrap();
+
+        // Duplicate request_id must not double-count or rewrite
+        let mut dupe = rec;
+        dupe.total_tokens = 9999;
+        let second = ledger.record_idempotent(dupe, &sk).unwrap();
+        assert_eq!(second.total_tokens, 150);
+
+        let (sum, _) = ledger.summarize(None).unwrap();
+        assert_eq!(sum.total_records, 1);
+        assert_eq!(sum.total_tokens, 150);
+    }
+}

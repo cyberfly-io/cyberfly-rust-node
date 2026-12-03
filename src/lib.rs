@@ -1,27 +1,35 @@
+pub mod api_v1;
+pub mod compute;
 pub mod config;
 pub mod crdt;
 pub mod crypto;
+pub mod distributed_scheduler;
 pub mod error;
 pub mod error_context;
 pub mod filters;
 pub mod gossip_discovery;
 pub mod graphql;
 pub mod graphql_indexing;
+pub mod hardware;
 pub mod indexing;
+pub mod inference;
+pub mod inference_runtime;
 pub mod ipfs;
 pub mod iroh_network;
 pub mod kadena;
+pub mod metering;
 pub mod metrics;
+pub mod model_registry;
 pub mod mqtt_bridge;
 pub mod network_resilience;
 pub mod node_region;
 pub mod peer_registry;
 pub mod resource_manager;
 pub mod retry;
+pub mod security;
 pub mod state_manager;
 pub mod storage;
 pub mod sync;
-pub mod inference;
 
 // Re-export commonly used types for easier testing
 pub use crate::crdt::CrdtStore;

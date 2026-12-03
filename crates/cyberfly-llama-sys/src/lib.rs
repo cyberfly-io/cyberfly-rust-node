@@ -1,0 +1,691 @@
+//! Audited minimal C ABI bindings and safe RAII wrappers for `ggml-org/llama.cpp`
+//! pinned to commit `75d911fff3e880fda4d5eadb3bba22bcebbb7293`.
+//!
+//! Ownership invariants:
+//! - `LlamaModel` owns `NonNull<ffi::llama_model>` and frees it via `llama_model_free`.
+//! - `LlamaContext` holds an `Arc<LlamaModel>` so the model ALWAYS outlives the context;
+//!   `LlamaContext` frees `ctx` BEFORE dropping its `Arc<LlamaModel>` reference.
+//! - `LlamaContext` is `!Sync` and `!Send` or guarded safely; here `LlamaContext` wraps
+//!   a mutable native pointer (`!Sync` enforced via `PhantomData<*mut ()>`).
+//! - All string and slice lengths are validated before crossing FFI.
+
+use std::ffi::{CStr, CString};
+use std::marker::PhantomData;
+use std::os::raw::{c_char, c_float, c_int, c_void};
+use std::path::Path;
+use std::ptr::NonNull;
+use std::sync::{Arc, Once};
+use thiserror::Error;
+
+pub const PINNED_UPSTREAM_COMMIT: &str = "75d911fff3e880fda4d5eadb3bba22bcebbb7293";
+
+#[derive(Debug, Error)]
+pub enum LlamaSysError {
+    #[error("FFI initialization failed: {0}")]
+    Init(String),
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
+    #[error("Native call failed ({code}): {message}")]
+    Native { code: i32, message: String },
+}
+
+#[allow(non_camel_case_types, dead_code)]
+pub mod ffi {
+    use super::*;
+
+    pub type llama_token = i32;
+    pub type llama_pos = i32;
+    pub type llama_seq_id = i32;
+
+    #[repr(C)]
+    pub struct llama_model {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct llama_context {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct llama_vocab {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct llama_sampler {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct mtmd_context {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct mtmd_bitmap {
+        _private: [u8; 0],
+    }
+
+    pub type llama_memory_t = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum llama_pooling_type {
+        Unspecified = -1,
+        None = 0,
+        Mean = 1,
+        Cls = 2,
+        Last = 3,
+        Rank = 4,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct llama_batch {
+        pub n_tokens: i32,
+        pub token: *mut llama_token,
+        pub embd: *mut c_float,
+        pub pos: *mut llama_pos,
+        pub n_seq_id: *mut i32,
+        pub seq_id: *mut *mut llama_seq_id,
+        pub logits: *mut i8,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct llama_chat_message {
+        pub role: *const c_char,
+        pub content: *const c_char,
+    }
+
+    // Parameter structs intentionally opaque-sized through constructor/getter wrappers or
+    // matched field-for-field to pinned `include/llama.h` commit 75d911fff3:
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct llama_model_params {
+        pub devices: *mut c_void,
+        pub tensor_buft_overrides: *const c_void,
+        pub n_gpu_layers: i32,
+        pub split_mode: i32,
+        pub load_mode: i32,
+        pub lazy_mode: i32,
+        pub main_gpu: i32,
+        pub tensor_split: *const c_float,
+        pub progress_callback: Option<unsafe extern "C" fn(f32, *mut c_void) -> bool>,
+        pub progress_callback_user_data: *mut c_void,
+        pub kv_overrides: *const c_void,
+        pub vocab_only: bool,
+        pub check_tensors: bool,
+        pub use_extra_bufts: bool,
+        pub no_host: bool,
+        pub no_alloc: bool,
+        pub load_mtp: bool,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct llama_context_params {
+        pub n_ctx: u32,
+        pub n_batch: u32,
+        pub n_ubatch: u32,
+        pub n_seq_max: u32,
+        pub n_rs_seq: u32,
+        pub n_outputs_max: u32,
+        pub n_outputs_max_per_seq: u32,
+        pub n_threads: i32,
+        pub n_threads_batch: i32,
+        pub ctx_type: i32,
+        pub rope_scaling_type: i32,
+        pub pooling_type: llama_pooling_type,
+        pub attention_type: i32,
+        pub flash_attn_type: i32,
+        pub rope_freq_base: f32,
+        pub rope_freq_scale: f32,
+        pub yarn_ext_factor: f32,
+        pub yarn_attn_factor: f32,
+        pub yarn_beta_fast: f32,
+        pub yarn_beta_slow: f32,
+        pub yarn_orig_ctx: u32,
+        pub cb_eval: *mut c_void,
+        pub cb_eval_user_data: *mut c_void,
+        pub type_k: i32,
+        pub type_v: i32,
+        pub moe_cache_size: usize,
+        pub moe_cache_cpu_share: f32,
+        pub abort_callback: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+        pub abort_callback_data: *mut c_void,
+        pub embeddings: bool,
+        pub offload_kqv: bool,
+        pub no_perf: bool,
+        pub op_offload: bool,
+        pub swa_full: bool,
+        pub kv_unified: bool,
+        pub samplers: *mut c_void,
+        pub n_samplers: usize,
+        pub ctx_other: *mut llama_context,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct llama_sampler_chain_params {
+        pub no_perf: bool,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct mtmd_context_params {
+        pub use_gpu: bool,
+        pub device: *mut c_void,
+        pub print_timings: bool,
+        pub n_threads: i32,
+        pub image_marker: *const c_char,
+        pub media_marker: *const c_char,
+        pub flash_attn_type: i32,
+        pub warmup: bool,
+        pub image_min_tokens: i32,
+        pub image_max_tokens: i32,
+        pub cb_eval: *mut c_void,
+        pub cb_eval_user_data: *mut c_void,
+        pub batch_max_tokens: i32,
+        pub progress_callback: Option<unsafe extern "C" fn(f32, *mut c_void) -> bool>,
+        pub progress_callback_user_data: *mut c_void,
+    }
+
+    extern "C" {
+        pub fn llama_backend_init();
+        pub fn llama_backend_free();
+        pub fn llama_version() -> *const c_char;
+
+        pub fn llama_model_default_params() -> llama_model_params;
+        pub fn llama_context_default_params() -> llama_context_params;
+        pub fn llama_sampler_chain_default_params() -> llama_sampler_chain_params;
+
+        pub fn llama_model_load_from_file(
+            path_model: *const c_char,
+            params: llama_model_params,
+        ) -> *mut llama_model;
+        pub fn llama_model_free(model: *mut llama_model);
+
+        pub fn llama_init_from_model(
+            model: *mut llama_model,
+            params: llama_context_params,
+        ) -> *mut llama_context;
+        pub fn llama_free(ctx: *mut llama_context);
+
+        pub fn llama_model_get_vocab(model: *const llama_model) -> *const llama_vocab;
+        pub fn llama_model_n_embd(model: *const llama_model) -> i32;
+        pub fn llama_model_n_ctx_train(model: *const llama_model) -> i32;
+        pub fn llama_model_n_layer(model: *const llama_model) -> i32;
+        pub fn llama_model_n_head_kv(model: *const llama_model) -> i32;
+        pub fn llama_model_chat_template(
+            model: *const llama_model,
+            name: *const c_char,
+        ) -> *const c_char;
+        pub fn llama_model_desc(
+            model: *const llama_model,
+            buf: *mut c_char,
+            buf_size: usize,
+        ) -> i32;
+
+        pub fn llama_n_ctx(ctx: *const llama_context) -> u32;
+        pub fn llama_n_batch(ctx: *const llama_context) -> u32;
+        pub fn llama_get_memory(ctx: *const llama_context) -> llama_memory_t;
+        pub fn llama_memory_clear(mem: llama_memory_t, data: bool);
+        pub fn llama_memory_seq_rm(
+            mem: llama_memory_t,
+            seq_id: llama_seq_id,
+            p0: llama_pos,
+            p1: llama_pos,
+        ) -> bool;
+
+        pub fn llama_vocab_is_eog(vocab: *const llama_vocab, token: llama_token) -> bool;
+        pub fn llama_tokenize(
+            vocab: *const llama_vocab,
+            text: *const c_char,
+            text_len: i32,
+            tokens: *mut llama_token,
+            n_tokens_max: i32,
+            add_special: bool,
+            parse_special: bool,
+        ) -> i32;
+        pub fn llama_token_to_piece(
+            vocab: *const llama_vocab,
+            token: llama_token,
+            buf: *mut c_char,
+            length: i32,
+            lstrip: i32,
+            special: bool,
+        ) -> i32;
+
+        pub fn llama_chat_apply_template(
+            tmpl: *const c_char,
+            chat: *const llama_chat_message,
+            n_msg: usize,
+            add_ass: bool,
+            buf: *mut c_char,
+            length: i32,
+        ) -> i32;
+
+        pub fn llama_batch_init(n_tokens: i32, embd: i32, n_seq_max: i32) -> llama_batch;
+        pub fn llama_batch_free(batch: llama_batch);
+        pub fn llama_encode(ctx: *mut llama_context, batch: llama_batch) -> i32;
+        pub fn llama_decode(ctx: *mut llama_context, batch: llama_batch) -> i32;
+
+        pub fn llama_get_logits_ith(ctx: *mut llama_context, i: i32) -> *mut c_float;
+        pub fn llama_get_embeddings_ith(ctx: *mut llama_context, i: i32) -> *mut c_float;
+        pub fn llama_get_embeddings_seq(
+            ctx: *mut llama_context,
+            seq_id: llama_seq_id,
+        ) -> *mut c_float;
+        pub fn llama_set_embeddings(ctx: *mut llama_context, embeddings: bool);
+
+        pub fn llama_sampler_chain_init(params: llama_sampler_chain_params) -> *mut llama_sampler;
+        pub fn llama_sampler_chain_add(chain: *mut llama_sampler, smpl: *mut llama_sampler);
+        pub fn llama_sampler_free(smpl: *mut llama_sampler);
+        pub fn llama_sampler_sample(
+            smpl: *mut llama_sampler,
+            ctx: *mut llama_context,
+            idx: i32,
+        ) -> llama_token;
+        pub fn llama_sampler_accept(smpl: *mut llama_sampler, token: llama_token);
+        pub fn llama_sampler_init_greedy() -> *mut llama_sampler;
+        pub fn llama_sampler_init_dist(seed: u32) -> *mut llama_sampler;
+        pub fn llama_sampler_init_top_k(k: i32) -> *mut llama_sampler;
+        pub fn llama_sampler_init_top_p(p: c_float, min_keep: usize) -> *mut llama_sampler;
+        pub fn llama_sampler_init_temp(t: c_float) -> *mut llama_sampler;
+        pub fn llama_sampler_init_penalties(
+            n_vocab: i32,
+            penalty_last_n: i32,
+            penalty_repeat: c_float,
+            penalty_freq: c_float,
+            penalty_present: c_float,
+        ) -> *mut llama_sampler;
+        pub fn llama_sampler_init_grammar(
+            vocab: *const llama_vocab,
+            grammar_str: *const c_char,
+            grammar_root: *const c_char,
+        ) -> *mut llama_sampler;
+
+        pub fn mtmd_context_params_default() -> mtmd_context_params;
+        pub fn mtmd_init_from_file(
+            mmproj_fname: *const c_char,
+            text_model: *const llama_model,
+            ctx_params: mtmd_context_params,
+        ) -> *mut mtmd_context;
+        pub fn mtmd_free(ctx: *mut mtmd_context);
+        pub fn mtmd_support_vision(ctx: *const mtmd_context) -> bool;
+        pub fn mtmd_support_audio(ctx: *const mtmd_context) -> bool;
+    }
+}
+
+static BACKEND_INIT: Once = Once::new();
+
+pub fn ensure_backend_initialized() {
+    BACKEND_INIT.call_once(|| unsafe {
+        ffi::llama_backend_init();
+    });
+}
+
+/// Safe RAII owner for `llama_model`.
+pub struct LlamaModel {
+    raw: NonNull<ffi::llama_model>,
+}
+
+// Model tensor weights are immutable post-load and safe to share across contexts via Arc.
+unsafe impl Send for LlamaModel {}
+unsafe impl Sync for LlamaModel {}
+
+impl Drop for LlamaModel {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::llama_model_free(self.raw.as_ptr());
+        }
+    }
+}
+
+impl LlamaModel {
+    pub fn load_from_file(path: &Path, gpu_layers: i32) -> Result<Arc<Self>, LlamaSysError> {
+        ensure_backend_initialized();
+        let path_str = path.to_str().ok_or_else(|| {
+            LlamaSysError::InvalidInput("Model path is not valid UTF-8".to_string())
+        })?;
+        let c_path = CString::new(path_str)
+            .map_err(|_| LlamaSysError::InvalidInput("Model path contains NUL byte".into()))?;
+        let mut params = unsafe { ffi::llama_model_default_params() };
+        params.n_gpu_layers = gpu_layers;
+        let ptr = unsafe { ffi::llama_model_load_from_file(c_path.as_ptr(), params) };
+        let raw = NonNull::new(ptr).ok_or_else(|| {
+            LlamaSysError::Init(format!("llama_model_load_from_file failed for {}", path_str))
+        })?;
+        Ok(Arc::new(Self { raw }))
+    }
+
+    pub fn n_embd(&self) -> usize {
+        unsafe { ffi::llama_model_n_embd(self.raw.as_ptr()).max(0) as usize }
+    }
+
+    pub fn n_ctx_train(&self) -> u32 {
+        unsafe { ffi::llama_model_n_ctx_train(self.raw.as_ptr()).max(0) as u32 }
+    }
+
+    pub fn n_layer(&self) -> u32 {
+        unsafe { ffi::llama_model_n_layer(self.raw.as_ptr()).max(0) as u32 }
+    }
+
+    pub fn chat_template(&self) -> Option<String> {
+        unsafe {
+            let ptr = ffi::llama_model_chat_template(self.raw.as_ptr(), std::ptr::null());
+            if ptr.is_null() {
+                None
+            } else {
+                Some(CStr::from_ptr(ptr).to_string_lossy().into_owned())
+            }
+        }
+    }
+
+    /// Tokenize UTF-8 text safely with explicit buffer reallocation on negative count.
+    pub fn tokenize(
+        &self,
+        text: &str,
+        add_special: bool,
+        parse_special: bool,
+    ) -> Result<Vec<i32>, LlamaSysError> {
+        let len_i32: i32 = text
+            .len()
+            .try_into()
+            .map_err(|_| LlamaSysError::InvalidInput("Input text exceeds i32 length".into()))?;
+        let vocab = unsafe { ffi::llama_model_get_vocab(self.raw.as_ptr()) };
+        if vocab.is_null() {
+            return Err(LlamaSysError::Init("Vocab pointer is null".into()));
+        }
+
+        let mut cap: i32 = len_i32.saturating_add(16);
+        let mut buf = vec![0i32; cap as usize];
+        let mut count = unsafe {
+            ffi::llama_tokenize(
+                vocab,
+                text.as_ptr() as *const c_char,
+                len_i32,
+                buf.as_mut_ptr(),
+                cap,
+                add_special,
+                parse_special,
+            )
+        };
+        if count == i32::MIN {
+            return Err(LlamaSysError::Native {
+                code: count,
+                message: "Tokenization overflow".into(),
+            });
+        }
+        if count < 0 {
+            cap = -count;
+            buf.resize(cap as usize, 0);
+            count = unsafe {
+                ffi::llama_tokenize(
+                    vocab,
+                    text.as_ptr() as *const c_char,
+                    len_i32,
+                    buf.as_mut_ptr(),
+                    cap,
+                    add_special,
+                    parse_special,
+                )
+            };
+        }
+        if count < 0 {
+            return Err(LlamaSysError::Native {
+                code: count,
+                message: "llama_tokenize failed".into(),
+            });
+        }
+        buf.truncate(count as usize);
+        Ok(buf)
+    }
+
+    pub fn token_to_piece(&self, token: i32, special: bool) -> Result<Vec<u8>, LlamaSysError> {
+        let vocab = unsafe { ffi::llama_model_get_vocab(self.raw.as_ptr()) };
+        if vocab.is_null() {
+            return Err(LlamaSysError::Init("Vocab pointer is null".into()));
+        }
+        let mut buf = vec![0u8; 64];
+        let n = unsafe {
+            ffi::llama_token_to_piece(
+                vocab,
+                token,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len() as i32,
+                0,
+                special,
+            )
+        };
+        if n < 0 {
+            let needed = (-n) as usize;
+            buf.resize(needed, 0);
+            let n2 = unsafe {
+                ffi::llama_token_to_piece(
+                    vocab,
+                    token,
+                    buf.as_mut_ptr() as *mut c_char,
+                    needed as i32,
+                    0,
+                    special,
+                )
+            };
+            if n2 < 0 {
+                return Err(LlamaSysError::Native {
+                    code: n2,
+                    message: "llama_token_to_piece failed".into(),
+                });
+            }
+            buf.truncate(n2 as usize);
+        } else {
+            buf.truncate(n as usize);
+        }
+        Ok(buf)
+    }
+
+    pub fn is_eog(&self, token: i32) -> bool {
+        let vocab = unsafe { ffi::llama_model_get_vocab(self.raw.as_ptr()) };
+        !vocab.is_null() && unsafe { ffi::llama_vocab_is_eog(vocab, token) }
+    }
+}
+
+/// Safe RAII owner for `llama_context` holding a strong reference to `LlamaModel`
+/// so context destruction ALWAYS precedes model release. Intentionally `!Sync`.
+pub struct LlamaContext {
+    raw: NonNull<ffi::llama_context>,
+    model: Arc<LlamaModel>,
+    _not_sync: PhantomData<*mut ()>,
+}
+
+impl Drop for LlamaContext {
+    fn drop(&mut self) {
+        // Explicit order: free context BEFORE `Arc<LlamaModel>` drops!
+        unsafe {
+            ffi::llama_free(self.raw.as_ptr());
+        }
+    }
+}
+
+impl LlamaContext {
+    pub fn new(
+        model: Arc<LlamaModel>,
+        n_ctx: u32,
+        n_batch: u32,
+        n_threads: i32,
+        embeddings: bool,
+        pooling_type: ffi::llama_pooling_type,
+        n_seq_max: u32,
+    ) -> Result<Self, LlamaSysError> {
+        let mut params = unsafe { ffi::llama_context_default_params() };
+        params.n_ctx = n_ctx;
+        params.n_batch = n_batch.max(1);
+        params.n_ubatch = n_batch.max(1);
+        params.n_seq_max = n_seq_max.max(1);
+        params.n_threads = n_threads;
+        params.n_threads_batch = n_threads;
+        params.embeddings = embeddings;
+        params.pooling_type = pooling_type;
+
+        let ptr = unsafe { ffi::llama_init_from_model(model.raw.as_ptr(), params) };
+        let raw = NonNull::new(ptr).ok_or_else(|| {
+            LlamaSysError::Init("llama_init_from_model returned null".to_string())
+        })?;
+        Ok(Self {
+            raw,
+            model,
+            _not_sync: PhantomData,
+        })
+    }
+
+    pub fn model(&self) -> &Arc<LlamaModel> {
+        &self.model
+    }
+
+    pub fn clear_kv_seq(&mut self, seq_id: i32) {
+        unsafe {
+            let mem = ffi::llama_get_memory(self.raw.as_ptr());
+            if !mem.is_null() {
+                ffi::llama_memory_seq_rm(mem, seq_id, -1, -1);
+            }
+        }
+    }
+
+    pub fn decode_tokens(&mut self, tokens: &[i32], seq_id: i32, pos0: i32, request_last_logits: bool) -> Result<(), LlamaSysError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let n = tokens.len() as i32;
+        let mut batch = unsafe { ffi::llama_batch_init(n, 0, 1) };
+        unsafe {
+            batch.n_tokens = n;
+            for (i, &tok) in tokens.iter().enumerate() {
+                *batch.token.add(i) = tok;
+                *batch.pos.add(i) = pos0 + i as i32;
+                *batch.n_seq_id.add(i) = 1;
+                *(*batch.seq_id.add(i)) = seq_id;
+                *batch.logits.add(i) = if !request_last_logits || i + 1 == tokens.len() { 1 } else { 0 };
+            }
+        }
+        let rc = unsafe { ffi::llama_decode(self.raw.as_ptr(), batch) };
+        unsafe { ffi::llama_batch_free(batch) };
+        if rc != 0 {
+            return Err(LlamaSysError::Native {
+                code: rc,
+                message: "llama_decode returned non-zero status".into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn get_embeddings_seq(&self, seq_id: i32) -> Option<Vec<f32>> {
+        let ptr = unsafe { ffi::llama_get_embeddings_seq(self.raw.as_ptr(), seq_id) };
+        if ptr.is_null() {
+            return None;
+        }
+        let dim = self.model.n_embd();
+        let slice = unsafe { std::slice::from_raw_parts(ptr, dim) };
+        Some(slice.to_vec())
+    }
+
+    pub fn raw_ptr(&mut self) -> *mut ffi::llama_context {
+        self.raw.as_ptr()
+    }
+}
+
+/// Safe RAII owner for a `llama_sampler` chain.
+pub struct LlamaSamplerChain {
+    raw: NonNull<ffi::llama_sampler>,
+    _not_sync: PhantomData<*mut ()>,
+}
+
+impl Drop for LlamaSamplerChain {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::llama_sampler_free(self.raw.as_ptr());
+        }
+    }
+}
+
+impl LlamaSamplerChain {
+    pub fn build(temp: f32, top_k: i32, top_p: f32, seed: Option<u32>) -> Result<Self, LlamaSysError> {
+        let params = unsafe { ffi::llama_sampler_chain_default_params() };
+        let chain_ptr = unsafe { ffi::llama_sampler_chain_init(params) };
+        let raw = NonNull::new(chain_ptr)
+            .ok_or_else(|| LlamaSysError::Init("llama_sampler_chain_init failed".into()))?;
+        unsafe {
+            if top_k > 0 {
+                ffi::llama_sampler_chain_add(raw.as_ptr(), ffi::llama_sampler_init_top_k(top_k));
+            }
+            if (0.0..1.0).contains(&top_p) {
+                ffi::llama_sampler_chain_add(raw.as_ptr(), ffi::llama_sampler_init_top_p(top_p, 1));
+            }
+            if temp <= 0.0 {
+                ffi::llama_sampler_chain_add(raw.as_ptr(), ffi::llama_sampler_init_greedy());
+            } else {
+                ffi::llama_sampler_chain_add(raw.as_ptr(), ffi::llama_sampler_init_temp(temp));
+                ffi::llama_sampler_chain_add(
+                    raw.as_ptr(),
+                    ffi::llama_sampler_init_dist(seed.unwrap_or(0xFFFFFFFF)),
+                );
+            }
+        }
+        Ok(Self {
+            raw,
+            _not_sync: PhantomData,
+        })
+    }
+
+    pub fn sample_last(&mut self, ctx: &mut LlamaContext) -> i32 {
+        let tok = unsafe { ffi::llama_sampler_sample(self.raw.as_ptr(), ctx.raw_ptr(), -1) };
+        unsafe { ffi::llama_sampler_accept(self.raw.as_ptr(), tok) };
+        tok
+    }
+}
+
+/// Safe RAII owner for multimodal projector (`mtmd_context`).
+pub struct MtmdContext {
+    raw: NonNull<ffi::mtmd_context>,
+    _model: Arc<LlamaModel>,
+    _not_sync: PhantomData<*mut ()>,
+}
+
+impl Drop for MtmdContext {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::mtmd_free(self.raw.as_ptr());
+        }
+    }
+}
+
+impl MtmdContext {
+    pub fn load(mmproj_path: &Path, model: Arc<LlamaModel>, n_threads: i32, use_gpu: bool) -> Result<Self, LlamaSysError> {
+        let p = mmproj_path.to_str().ok_or_else(|| {
+            LlamaSysError::InvalidInput("mmproj path not valid UTF-8".into())
+        })?;
+        let c_p = CString::new(p)
+            .map_err(|_| LlamaSysError::InvalidInput("mmproj path contains NUL".into()))?;
+        let mut params = unsafe { ffi::mtmd_context_params_default() };
+        params.n_threads = n_threads.max(1);
+        params.use_gpu = use_gpu;
+        let ptr = unsafe { ffi::mtmd_init_from_file(c_p.as_ptr(), model.raw.as_ptr(), params) };
+        let raw = NonNull::new(ptr).ok_or_else(|| {
+            LlamaSysError::Init(format!("mtmd_init_from_file failed for {}", p))
+        })?;
+        Ok(Self {
+            raw,
+            _model: model,
+            _not_sync: PhantomData,
+        })
+    }
+
+    pub fn supports_vision(&self) -> bool {
+        unsafe { ffi::mtmd_support_vision(self.raw.as_ptr()) }
+    }
+
+    pub fn supports_audio(&self) -> bool {
+        unsafe { ffi::mtmd_support_audio(self.raw.as_ptr()) }
+    }
+}

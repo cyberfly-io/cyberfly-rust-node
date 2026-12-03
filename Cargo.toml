@@ -4,14 +4,23 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-default = []
+default = ["inference-onnx"]
 jemalloc = ["tikv-jemallocator"]
+inference-onnx = ["dep:ort", "dep:ndarray"]
+inference-llamacpp = ["dep:cyberfly-llama-sys"]
+inference-llamacpp-cuda = ["inference-llamacpp", "cyberfly-llama-sys/cuda"]
+inference-llamacpp-vulkan = ["inference-llamacpp", "cyberfly-llama-sys/vulkan"]
+inference-ncnn = ["dep:ncnn-rust"]
+inference-ncnn-vulkan = ["inference-ncnn", "ncnn-rust/vulkan"]
+inference-pdf = []
+compute-firecracker = []
+legacy-mnn-ocr = ["dep:ocr-rs"]
 
 [dependencies]
 # Memory allocator - jemalloc significantly improves perf for multi-threaded workloads
 tikv-jemallocator = { version = "0.6", optional = true }
 # Async runtime (optimized features only)
-tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "fs", "time", "sync", "signal", "parking_lot"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "fs", "time", "sync", "signal", "parking_lot", "process", "io-util", "io-std"] }
 tokio-stream = "0.1"
 futures = "0.3"
 
@@ -54,6 +63,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+toml = "0.8"
 
 # Error handling
 anyhow = "1.0"
@@ -74,12 +84,17 @@ postcard = { version = "1.0", features = ["alloc"] }
 base64 = "0.22"
 uuid = { version = "1.10", features = ["v4", "serde"] }
 sha2 = "0.10"
+blake3 = "1.5"
 md5 = "0.7"
 hex = "0.4"
 regex = "1.10"
 rand = "0.10"
 jsonpath_lib = "0.3"
 moka = { version = "0.10", features = ["future"] }
+unicode-normalization = "0.1"
+hound = "3.5"
+libc = "0.2"
+tempfile = "3.8"
 
 # Metrics
 prometheus = "0.13"
@@ -90,12 +105,18 @@ once_cell = "1.19"
 # Pinned to =2.0.0-rc.10: rc.11+ made Session::inputs private, moved
 # session::output::SessionOutputs, and tightened TensorArrayData impls.
 # Our `inference.rs` targets the rc.10 API; un-pin only after porting.
-ort = { version = "=2.0.0-rc.10", features = ["ndarray", "download-binaries"] }
-ndarray = { version = "0.16", features = ["std"] }
+ort = { version = "=2.0.0-rc.10", optional = true, default-features = false, features = ["std", "ndarray", "tracing", "download-binaries"] }
+ndarray = { version = "0.16", optional = true, features = ["std"] }
 image = "0.25"
 
-# PaddleOCR (MNN-based, PP-OCRv5 support with GPU acceleration)
-ocr-rs = "2.0"
+# Native llama.cpp C ABI bindings (enabled via `inference-llamacpp`)
+cyberfly-llama-sys = { path = "crates/cyberfly-llama-sys", optional = true }
+
+# Native NCNN Rust bindings for PP-OCRv5/v6 (enabled via `inference-ncnn`)
+ncnn-rust = { git = "https://github.com/Edwardssss/ncnn.rust", tag = "v0.4.1", optional = true }
+
+# Legacy MNN PaddleOCR (requires libclang for bindgen; superseded by ncnn-rust PP-OCRv5/v6)
+ocr-rs = { version = "2.0", optional = true }
 
 # OpenSSL with vendored feature for Linux cross-compilation (Windows/macOS use native TLS stores)
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -104,7 +125,6 @@ openssl-sys = { version = "0.9", features = ["vendored"] }
 [dev-dependencies]
 # Testing framework
 tokio-test = "0.4"
-tempfile = "3.8"
 serial_test = "3.0"
 
 # Compilation optimization profiles
