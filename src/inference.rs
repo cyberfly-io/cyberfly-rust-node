@@ -3084,7 +3084,7 @@ mod tests {
 
     /// Generate a valid EndpointId from a random signing key
     fn generate_valid_endpoint_id() -> EndpointId {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let secret_key = SigningKey::generate(&mut rng);
         let public_key_bytes = secret_key.verifying_key().to_bytes();
         let iroh_public_key = iroh::PublicKey::from_bytes(&public_key_bytes).unwrap();
@@ -3133,7 +3133,7 @@ mod tests {
 
     #[test]
     fn test_signed_message_roundtrip() {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let secret_key = SigningKey::generate(&mut rng);
 
         let job = InferenceJob {

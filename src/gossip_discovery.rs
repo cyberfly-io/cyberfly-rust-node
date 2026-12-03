@@ -13,12 +13,13 @@ use dashmap::DashMap;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use iroh::EndpointId;
 use iroh_gossip::{
-    net::Gossip,
-    api::{Event, GossipReceiver, GossipSender},
-    proto::TopicId,
+    Event,
+    Gossip,
+    GossipReceiver,
+    GossipSender,
+    TopicId,
 };
 use serde::{Deserialize, Serialize};
-use rand::Rng;
 use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
@@ -134,11 +135,8 @@ impl SignedDiscoveryMessage {
 /// Gossip discovery errors
 #[derive(Error, Debug)]
 pub enum GossipDiscoveryError {
-    #[error("Gossip net error: {0}")]
-    GossipNet(#[from] iroh_gossip::net::Error),
-    
-    #[error("Gossip API error: {0}")]
-    GossipApi(#[from] iroh_gossip::api::ApiError),
+    #[error("Gossip error: {0}")]
+    Gossip(#[from] iroh_gossip::Error),
     
     #[error("Channel send error")]
     ChannelSend,
@@ -356,6 +354,7 @@ impl DiscoveryReceiver {
                 Event::Lagged => {
                     warn!("⚠️ Gossip discovery lagged - missed messages");
                 }
+                _ => {}
             }
         }
         warn!("Gossip discovery receiver loop ended unexpectedly");
@@ -557,7 +556,7 @@ mod tests {
 
     #[test]
     fn test_signed_message_roundtrip() {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let secret_key = SigningKey::generate(&mut rng);
         let node_id = verifying_key_to_node_id(&secret_key.verifying_key()).unwrap();
         
@@ -584,7 +583,7 @@ mod tests {
 
     #[test]
     fn test_tampered_message_fails() {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let secret_key = SigningKey::generate(&mut rng);
         let node_id = verifying_key_to_node_id(&secret_key.verifying_key()).unwrap();
         
@@ -611,7 +610,7 @@ mod tests {
 
     #[test]
     fn test_node_id_spoofing_detection() {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let secret_key = SigningKey::generate(&mut rng);
         let other_key = SigningKey::generate(&mut rng);
         let other_node_id = verifying_key_to_node_id(&other_key.verifying_key()).unwrap();

@@ -63,7 +63,7 @@ fn create_test_operation_with_timestamp(signing_key: &SigningKey, db_name: &str,
 
 #[tokio::test]
 async fn test_signed_operation_verify_valid() {
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
@@ -76,7 +76,7 @@ async fn test_signed_operation_verify_valid() {
 
 #[tokio::test]
 async fn test_signed_operation_verify_invalid_signature() {
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
@@ -92,7 +92,7 @@ async fn test_signed_operation_verify_invalid_signature() {
 
 #[tokio::test]
 async fn test_signed_operation_verify_wrong_db_name() {
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
@@ -104,7 +104,7 @@ async fn test_signed_operation_verify_wrong_db_name() {
 
 #[tokio::test]
 async fn test_signed_operation_short_format() {
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
@@ -144,7 +144,7 @@ async fn test_signed_operation_short_format() {
 #[tokio::test]
 async fn test_sync_store_add_operation() {
     let store = SyncStore::new();
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
@@ -166,7 +166,7 @@ async fn test_sync_store_add_operation() {
 #[tokio::test]
 async fn test_sync_store_duplicate_operation() {
     let store = SyncStore::new();
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
@@ -192,7 +192,7 @@ async fn test_sync_store_duplicate_operation() {
 #[tokio::test]
 async fn test_sync_store_get_operations_for_db() {
     let store = SyncStore::new();
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
@@ -221,7 +221,7 @@ async fn test_sync_store_get_operations_for_db() {
 #[tokio::test]
 async fn test_sync_store_get_operations_since() {
     let store = SyncStore::new();
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
@@ -246,7 +246,7 @@ async fn test_sync_store_get_operations_since() {
 #[tokio::test]
 async fn test_sync_store_operation_count() {
     let store = SyncStore::new();
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
@@ -269,7 +269,7 @@ async fn test_sync_store_operation_count() {
 #[tokio::test]
 async fn test_sync_store_get_operations_count_for_db() {
     let store = SyncStore::new();
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
@@ -295,7 +295,7 @@ async fn test_sync_store_get_operations_count_for_db() {
 #[tokio::test]
 async fn test_sync_store_merge_operations() {
     let store = SyncStore::new();
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
@@ -316,7 +316,7 @@ async fn test_sync_store_merge_operations() {
 
 #[tokio::test]
 async fn test_sync_message_serialization() {
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());

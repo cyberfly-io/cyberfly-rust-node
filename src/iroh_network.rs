@@ -5,9 +5,10 @@ use anyhow::Result;
 use iroh::{Endpoint, EndpointId, EndpointAddr, TransportAddr, SecretKey, protocol::Router, Watcher};
 use iroh_blobs::{BlobsProtocol, store::fs::FsStore};
 use iroh_gossip::{
-    net::Gossip, 
-    proto::TopicId,
-    api::{Event as GossipEvent, GossipSender},
+    Event as GossipEvent,
+    Gossip,
+    GossipSender,
+    TopicId,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1387,6 +1388,7 @@ impl IrohNetwork {
             GossipEvent::Lagged => {
                 tracing::warn!("Sync gossip lagged - missed messages");
             }
+            _ => {}
         }
 
         Ok(())
@@ -1438,6 +1440,7 @@ impl IrohNetwork {
             GossipEvent::Lagged => {
                 tracing::warn!("Latency gossip lagged - missed messages");
             }
+            _ => {}
         }
 
         Ok(())
@@ -1527,6 +1530,7 @@ impl IrohNetwork {
             GossipEvent::Lagged => {
                 tracing::warn!("Inference-jobs gossip lagged - missed messages");
             }
+            _ => {}
         }
 
         Ok(())
@@ -1594,6 +1598,7 @@ impl IrohNetwork {
             GossipEvent::Lagged => {
                 tracing::warn!("Inference-results gossip lagged - missed messages");
             }
+            _ => {}
         }
 
         Ok(())
@@ -1781,6 +1786,7 @@ impl IrohNetwork {
             GossipEvent::Lagged => {
                 tracing::warn!("Peer discovery gossip lagged - missed messages");
             }
+            _ => {}
         }
         
         Ok(())
@@ -1921,6 +1927,7 @@ impl IrohNetwork {
             GossipEvent::Lagged => {
                 tracing::warn!("Gossip lagged - missed messages");
             }
+            _ => {}
         }
 
         Ok(())

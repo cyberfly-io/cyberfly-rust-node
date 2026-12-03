@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[tokio::test]
 async fn test_verify_signature_valid() {
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_bytes = verifying_key.as_bytes();
@@ -19,7 +19,7 @@ async fn test_verify_signature_valid() {
 
 #[tokio::test]
 async fn test_verify_signature_invalid() {
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_bytes = verifying_key.as_bytes();
@@ -47,7 +47,7 @@ async fn test_verify_signature_invalid_key_length() {
 
 #[tokio::test]
 async fn test_verify_signature_invalid_signature_length() {
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_bytes = verifying_key.as_bytes();
@@ -62,7 +62,7 @@ async fn test_verify_signature_invalid_signature_length() {
 
 #[tokio::test]
 async fn test_verify_signature_message_too_large() {
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_bytes = verifying_key.as_bytes();
@@ -148,7 +148,7 @@ async fn test_secure_hex_decode_empty() {
 
 #[tokio::test]
 async fn test_verify_db_name_secure_valid() {
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
@@ -160,7 +160,7 @@ async fn test_verify_db_name_secure_valid() {
 
 #[tokio::test]
 async fn test_verify_db_name_secure_invalid() {
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
@@ -190,7 +190,7 @@ async fn test_constant_time_eq_different_lengths() {
 
 #[tokio::test]
 async fn test_generate_db_name() {
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
@@ -202,7 +202,7 @@ async fn test_generate_db_name() {
 
 #[tokio::test]
 async fn test_verify_db_name() {
-    let mut csprng = rand::thread_rng();
+    let mut csprng = rand::rng();
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());

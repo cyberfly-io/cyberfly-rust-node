@@ -25,9 +25,9 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use anyhow::Result;
 use axum::{routing::get, Router};
-// iroh 0.98 renamed `discovery` → `address_lookup` (see release notes).
-use iroh::address_lookup::pkarr::dht::DhtAddressLookup;
-use iroh::address_lookup::mdns::MdnsAddressLookup;
+// iroh 1.x moved mDNS and mainline/pkarr DHT address lookup into standalone crates.
+use iroh_mainline_address_lookup::DhtAddressLookup;
+use iroh_mdns_address_lookup::MdnsAddressLookup;
 use iroh::endpoint::presets;
 // Arc used in places during runtime; prefix to avoid unused import warning in some builds
 #[allow(unused_imports)]
@@ -240,7 +240,7 @@ async fn main() -> Result<()> {
     let blobs = iroh_blobs::BlobsProtocol::new(&store, None);
 
     // Create gossip protocol
-    let gossip = iroh_gossip::net::Gossip::builder().spawn(endpoint.clone());
+    let gossip = iroh_gossip::Gossip::builder().spawn(endpoint.clone());
     tracing::info!("Gossip protocol initialized");
 
     // Build protocol router with both blobs AND gossip protocols

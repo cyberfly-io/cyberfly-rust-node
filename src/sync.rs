@@ -909,7 +909,7 @@ mod tests {
 
     #[test]
     fn test_signed_operation_verify() {
-        let mut csprng = rand::thread_rng();
+        let mut csprng = rand::rng();
         let signing_key = SigningKey::generate(&mut csprng);
         let verifying_key = signing_key.verifying_key();
         let public_key_hex = hex::encode(verifying_key.as_bytes());
