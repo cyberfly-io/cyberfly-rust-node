@@ -35,23 +35,29 @@ fi
 [[ -z "$(git -C "$LLAMA_CPP_DIR" status --porcelain)" ]]
 export LLAMA_CPP_DIR
 
-echo "[3/5] Verify the NCNN SDK matched to ncnn-rust v0.4.1..."
-[[ "$(uname -m)" == x86_64 ]] || { echo "This profile requires Linux x86_64" >&2; exit 1; }
-sdk=ncnn-rust-sdk-20261020-linux-x64-cpu
-archive="$BUILD_DIR/$sdk.tar.gz"
-if [[ ! -f "$archive" ]]; then
-  download=$(mktemp "$BUILD_DIR/.ncnn.XXXXXXXX")
-  trap 'rm -f "$download"' EXIT
-  curl --fail --location --retry 3 --output "$download" \
-    "https://github.com/Edwardssss/ncnn.rust/releases/download/sdk-20261020/$sdk.tar.gz"
-  echo "1c660be983b801ae83a524a6e89f10a21fe144a187828d661e5583b15a1c1728  $download" | sha256sum -c -
-  mv "$download" "$archive"
+echo "[3/5] Build the NCNN SDK against the target system libc..."
+ncnn_revision=7e36d25cb153092ba87a60530455c7376fedf452
+ncnn_src="$BUILD_DIR/ncnn-20261020"
+if [[ ! -d "$ncnn_src" ]]; then
+  git clone --depth 1 --branch 20261020 https://github.com/Tencent/ncnn.git "$ncnn_src"
 fi
-echo "1c660be983b801ae83a524a6e89f10a21fe144a187828d661e5583b15a1c1728  $archive" | sha256sum -c -
-NCNN_INSTALL_DIR=$(mktemp -d "$BUILD_DIR/ncnn-sdk.XXXXXXXX")
-tar -xzf "$archive" -C "$NCNN_INSTALL_DIR"
+[[ "$(git -C "$ncnn_src" rev-parse HEAD)" == "$ncnn_revision" ]]
+[[ -z "$(git -C "$ncnn_src" status --porcelain)" ]]
+NCNN_INSTALL_DIR="$BUILD_DIR/ncnn-install"
+cmake -S "$ncnn_src" -B "$BUILD_DIR/ncnn-build" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$NCNN_INSTALL_DIR" \
+  -DNCNN_VERSION=20261020 -DNCNN_SHARED_LIB=ON -DNCNN_VULKAN=OFF \
+  -DNCNN_C_API=ON -DNCNN_STDIO=ON -DNCNN_STRING=ON -DNCNN_PIXEL=ON \
+  -DNCNN_PIXEL_ROTATE=ON -DNCNN_PIXEL_AFFINE=ON -DNCNN_PIXEL_DRAWING=ON \
+  -DNCNN_BATCH=ON -DNCNN_BF16=ON -DNCNN_INT8=ON -DNCNN_VALIDATION=ON \
+  -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_BENCHMARK=OFF \
+  -DNCNN_BUILD_TESTS=OFF -DNCNN_OPENMP=OFF
+cmake --build "$BUILD_DIR/ncnn-build" --parallel "$JOBS"
+cmake --install "$BUILD_DIR/ncnn-build"
 export NCNN_INSTALL_DIR
 export CYBERFLY_LLAMA_STATIC=1
+export CC=gcc CXX=g++
+export CYBERFLY_LLAMA_GNU_OPENMP=1
 
 echo "[4/5] Build full Linux native binary..."
 cargo build --locked "${CARGO_FLAGS[@]}" \
