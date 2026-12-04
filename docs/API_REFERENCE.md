@@ -1,41 +1,41 @@
-# CyberFly HTTP & P2P API Reference (`src/api_v1.rs`)
+# CyberFly HTTP API & Model Registry Reference
 
-All existing endpoints (`/`, `/health`, `/ready`, `/graphql`, `/ws`, `/playground`, `/schema.graphql`, `/blobs/upload`, `/blobs/{hash}`) remain completely unchanged.
+All core endpoints (`/`, `/health`, `/ready`, `/graphql`, `/ws`, `/playground`, `/schema.graphql`, `/blobs/upload`, `/blobs/{hash}`) remain backward compatible.
 
-When `security.require_auth = true`, pass either `Authorization: Bearer <key>` or `X-API-Key: <key>`, plus optional `X-Tenant-Id: <tenant>`.
+When `security.require_auth = true`, requests must authenticate via `Authorization: Bearer <tenant>:<secret>` or `X-API-Key: <tenant>:<secret>`. Supply optional `Idempotency-Key` headers for deterministic deduplication across retries.
 
-## 1. Models & Cluster Discovery
-- **`GET /v1/models`**: Returns OpenAI-style `{ "object": "list", "data": [...] }` merging local Sled manifests, loaded runtime backend status, capabilities, and hardware footprints.
-- **`GET /v1/nodes`**: Returns validated live peer `NodeAdvertisement`s discovered on `cyberfly-compute-ads-v1-0000000!`.
-- **`GET /v1/capacity`**: Returns host `HardwareProfile`, `LeaseAdmissionController` free RAM/slot headroom, loaded `BackendHealth[]`, and active MicroVM count.
-- **`GET /v1/usage?tenant_id=...`**: Returns aggregated `UsageAggregateSummary` and Ed25519-signed `UsageRecord[]` receipts from Sled.
+---
 
-## 2. LLM & Multimodal Inference
-- **`POST /v1/chat/completions`**:
-  - Request: OpenAI-compatible JSON (`model`, `messages[]` supporting text, `image_url`/`image_base64`, `input_audio`/`audio_base64`, `temperature`, `top_p`, `top_k`, `repeat_penalty`, `max_tokens`, `seed`, `stop`, `stream`, `tools[]`, `response_format`).
-  - Streaming (`stream: true`): Returns `text/event-stream` (`data: {...}\n\n` deltas ending in `data: [DONE]\n\n`). Disconnecting cancels backend token generation via `CancellationHandle`.
-  - Non-streaming: Returns OpenAI chat completion JSON + `cyberfly_receipt_signature`.
-- **`POST /v1/requests/{id}/cancel`**: Explicitly triggers cooperative cancellation for an active request ID.
+## 1. Discovery & Metering Endpoints
 
-## 3. Embeddings
-- **`POST /v1/embeddings`**: Accepts `model`, `input` (string or `string[]`), `mode` (`query` | `document` | `clustering` | `classification` | `semantic_similarity`), optional `dimensions` (MRL truncation + L2 normalization), and `task_prefix`.
-- **`POST /v1/embeddings/multimodal`**: Accepts `model`, `inputs[]`, `parts[]` (`ContentPart` media/text).
+- **`GET /v1/models`**: OpenAI-compatible list combining local Sled manifests, loaded backends, capabilities, and memory estimates.
+- **`GET /v1/nodes`**: Verified live `NodeAdvertisement` descriptors discovered via gossip.
+- **`GET /v1/capacity`**: Host `HardwareProfile`, `LeaseAdmissionController` headroom, backend health, and active MicroVM slots.
+- **`GET /v1/usage`**: Aggregated `UsageAggregateSummary` and Ed25519-signed `UsageRecord` receipts scoped to the caller tenant.
 
-## 4. Document & Image OCR
-- **`POST /v1/ocr`**:
-  - Body: `{ "model": "pp-ocrv5-6-ncnn", "data_base64": "...", "mime_type": "image/png" | "application/pdf", "language": "en|ta|hi|ar|...", "profile": "mobile|v6_tiny|v6_small|v6_medium" }`.
-  - Response: `{ "id", "model", "language", "pages", "text", "lines": [...], "latency_ms", "cyberfly_receipt_signature" }`.
+## 2. Inference Endpoints
 
-## 5. Multilingual & Code-Mixed Speech (`POST /v1/audio/speech`)
-- Body: `{ "model": "mithi-tiny" | "supertonic-3", "input": "...", "voice": "charvi" | "satvik" | "M1..F5", "language": "auto|ta|hi|en|...", "speed": 1.0, "response_format": "wav|pcm16|pcm_f32", "steps": 5, "seed": 42 }`.
-- Response: Binary `audio/wav` or `audio/pcm` body with headers:
-  - `x-cyberfly-sample-rate` (`24000` for Mithi Tiny, `44100` for Supertonic 3)
-  - `x-cyberfly-duration-ms`
-  - `x-cyberfly-request-id`
-  - `x-cyberfly-normalized-text`
+- **`POST /v1/chat/completions`**: OpenAI-compatible JSON + SSE streaming (`stream: true`) supporting text and vision (`image_url`/`image_base64`) on `gemma-4-e4b-it`, with sampling controls (`temperature`, `top_p`, `top_k`, `repeat_penalty`, `max_tokens` `1..=8192`, `seed`, `stop`, `tools`, `response_format`).
+- **`POST /v1/requests/{id}/cancel`**: Cooperative cancellation across local and remote QUIC workers.
+- **`POST /v1/embeddings` & `/v1/embeddings/multimodal`**: Dense vectors with query/document task modes and Matryoshka dimensions (`768`, `512`, `256`, `128`).
+- **`POST /v1/ocr`**: Accepts `model` (`pp-ocrv5` | `pp-ocrv5-6-ncnn`), `data_base64`, `mime_type` (`image/*` or `application/pdf`), `language`, and `profile` (`v5`, `v6_tiny`, `v6_small`, `v6_medium`, `mobile`).
+- **`POST /v1/audio/speech`**: Generates `wav`, `pcm16`, or `pcm_f32` audio on `mithi-tiny` (`24000 Hz`) or `supertonic-3` (`44100 Hz`) returning `x-cyberfly-sample-rate`, `x-cyberfly-duration-ms`, `x-cyberfly-request-id`, and `x-cyberfly-normalized-text`.
 
-## 6. Isolated MicroVM Compute (`/v1/compute/instances`)
-- **`POST /v1/compute/instances`**: Validates `vcpu_count`, `mem_size_mib`, `lease_duration_secs`, `kernel_path`, `kernel_sha256`, `rootfs_path`, `rootfs_sha256`, `boot_args`, `allow_outbound_network`. Atomically acquires capacity lease before launching Firecracker; releases lease on failure.
-- **`GET /v1/compute/instances`**: Lists caller-owned VMs.
-- **`GET /v1/compute/instances/{id}`**: Fetches VM state (`Provisioning | Running | Stopping | Stopped | Expired | Failed`).
-- **`DELETE /v1/compute/instances/{id}`**: Stops MicroVM cleanly and deletes tenant overlay workspace.
+## 3. Isolated MicroVM Compute (`/v1/compute/instances`)
+
+- **`POST /v1/compute/instances`**: Requests approved `kernel_id`, `rootfs_id`, optional checksums, `vcpu_count`, `mem_size_mib`, `disk_quota_mib`, `lease_duration_secs`, and `allow_outbound_network`.
+- **`GET /v1/compute/instances` / `/{id}`**: List caller-owned MicroVMs or inspect VM state (`Provisioning | Running | Stopping | Stopped | Expired | Failed`).
+- **`DELETE /v1/compute/instances/{id}`**: Tear down VM and ephemeral overlay disk.
+
+---
+
+## 4. Built-In Model Registry (`src/model_registry.rs`)
+
+1. **`gemma-4-e4b-it-qat`** (`unsloth/gemma-4-E4B-it-qat-GGUF`, `LlamaCpp` + optional `mmproj-BF16.gguf`) — Gemma Terms of Use.
+2. **`embeddinggemma-2`** (`unsloth/embeddinggemma-2-GGUF`, `LlamaCpp`, Matryoshka `128..768`) — Gemma Terms of Use.
+3. **`pp-ocrv5-6-ncnn`** (`qefro/pp-OCRv5-6-ncnn`, detection + orientation + `v5`/`v6` recognition across Tamil, Telugu, Hindi, Arabic, English, etc.) — `Apache-2.0`.
+4. **`mithi-tiny`** (`Oomni/mithi-tiny`, ONNX Runtime, 11 Indic + English languages, voices `satvik`, `charvi`) — `Apache-2.0`.
+5. **`supertonic-3`** (`Supertone/supertonic-3`, 4-stage ONNX Runtime pipeline, voices `M1..F5`, `auto` language routing) — `BigScience Open RAIL-M`.
+6. **Mobile Edge (`LiteRT-LM`)**: `gemma-4-e2b-it-litert-lm` and `embeddinggemma-2-text-270m-litert-lm` (`Apache-2.0` / Gemma Terms).
+
+Staging downloads verify exact byte sizes, SHA-256, BLAKE3, and optional Ed25519 manifest signatures inside `.staging/` with atomic promotion, rollback (`previous_good_revision`), and LRU disk quota eviction.

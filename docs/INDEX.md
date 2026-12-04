@@ -8,17 +8,24 @@ This index provides quick navigation to all documentation for the advanced stora
 
 ### Core Documentation
 
-- **[README_FILTERS.md](../README_FILTERS.md)** - Quick start guide for new filtering features
-- **[IMPLEMENTATION_SUMMARY.md](../IMPLEMENTATION_SUMMARY.md)** - Complete implementation overview
-- **[GRAPHQL_EXAMPLES.md](../GRAPHQL_EXAMPLES.md)** - GraphQL API query examples
+- **[README.md](../README.md)** - Project overview and quick start
+- **[schema.graphql](../schema.graphql)** - Full GraphQL schema definition
+- **[IMPLEMENTATION_TRACKER.md](IMPLEMENTATION_TRACKER.md)** - Decentralized AI, compute & storage implementation tracker
 
 ### Detailed Guides
 
+- **[ARCHITECTURE.md](ARCHITECTURE.md)** - System topology, P2P inference protocol, and Firecracker compute network
+- **[API_REFERENCE.md](API_REFERENCE.md)** - HTTP `/v1/*` API & Model Registry specifications
+- **[DEPLOYMENT_AND_OPERATIONS.md](DEPLOYMENT_AND_OPERATIONS.md)** - Build profiles, deployment & node operator guide
+- **[SECURITY.md](SECURITY.md)** - Threat model & Phase 2 security audit report
+- **[BENCHMARKS.md](BENCHMARKS.md)** - Host micro-benchmarks & Qefro benchmark plan
+- **[IMPLEMENTATION_TRACKER.md](IMPLEMENTATION_TRACKER.md)** - Phase implementation tracker
+- **[PHASE2_ACCEPTANCE_REPORT.md](PHASE2_ACCEPTANCE_REPORT.md)** - Consolidated Phase 2 acceptance & readiness report
 - **[ADVANCED_FILTERS.md](ADVANCED_FILTERS.md)** - Comprehensive filtering system documentation
 - **[STORAGE_IMPROVEMENTS.md](STORAGE_IMPROVEMENTS.md)** - Storage layer enhancements
 - **[GET_ALL_STREAM.md](GET_ALL_STREAM.md)** - getAllStream feature documentation
 - **[NETWORK_RESILIENCE.md](NETWORK_RESILIENCE.md)** - Circuit breaker, reputation, bandwidth throttling
-- **[INDEXING.md](INDEXING.md)** - Secondary indexing system
+- **[INDEXING.md](INDEXING.md)** - Secondary indexing system & memory management
 - **[SIGNATURE_AND_FILTERS.md](SIGNATURE_AND_FILTERS.md)** - Signature verification and filters
 
 ## Features by Category
@@ -204,7 +211,7 @@ storage.set_json("key2", ".", r#"{"_id": "doc123", "data": "v2"}"#).await?;
 
 ## GraphQL API
 
-**Documentation:** [GRAPHQL_EXAMPLES.md](../GRAPHQL_EXAMPLES.md)
+**Documentation:** [schema.graphql](../schema.graphql) · [API_REFERENCE.md](API_REFERENCE.md)
 
 ### New Queries
 
