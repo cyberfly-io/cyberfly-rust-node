@@ -435,6 +435,8 @@ pub struct BlobOperation {
 
 #[derive(SimpleObject, Clone)]
 pub struct NodeInfo {
+    /// Source revision embedded by the release build.
+    pub build_commit: Option<String>,
     pub node_id: String,
     pub peer_id: String,
     pub health: String,
@@ -1858,6 +1860,7 @@ impl QueryRoot {
         let region = crate::node_region::get_node_region();
 
         Ok(NodeInfo {
+            build_commit: option_env!("GITHUB_SHA").map(str::to_owned),
             node_id: node_id.clone(),
             peer_id: node_id,
             health: health.to_string(),
