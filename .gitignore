@@ -99,3 +99,6 @@ local/
 temp/
 scratch/
 data/
+
+# Commit the application dependency graph for locked builds.
+!/Cargo.lock
