@@ -1,0 +1,21 @@
+[node]
+name = "cyberfly-storage-1"
+region = "auto"
+role = "storage"
+data_dir = "/opt/cyberfly-dev/data/storage"
+
+[resources]
+max_ram_bytes = 2147483648
+max_disk_bytes = 34359738368
+max_concurrent_inference = 0
+max_concurrent_vms = 0
+
+[inference]
+enabled = false
+
+[compute]
+enabled = false
+
+[security]
+require_auth = false
+rate_limit_rpm = 120

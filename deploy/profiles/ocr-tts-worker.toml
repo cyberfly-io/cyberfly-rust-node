@@ -1,0 +1,37 @@
+[node]
+name = "cyberfly-ocr-tts-worker-1"
+region = "auto"
+role = "inference"
+data_dir = "/opt/cyberfly-dev/data/ocr-tts-worker"
+
+[resources]
+reserved_system_ram_bytes = 1073741824
+max_concurrent_inference = 4
+operation_timeout_secs = 90
+
+[inference]
+enabled = true
+request_queue_depth = 64
+
+[inference.llama]
+enabled = false
+
+[inference.ocr]
+enabled = true
+default_profile = "v6_small"
+default_language = "ta"
+worker_threads = 4
+max_side_len = 1024
+enable_angle_cls = true
+max_pdf_pages = 50
+
+[inference.tts]
+enabled = true
+mithi_enabled = true
+supertonic_enabled = true
+default_mithi_voice = "charvi"
+default_supertonic_voice = "M1"
+streaming_enabled = true
+
+[compute]
+enabled = false

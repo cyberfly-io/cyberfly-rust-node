@@ -1,0 +1,19 @@
+[Unit]
+Description=CyberFly Node (%i profile)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cyberfly-dev
+Group=cyberfly-dev
+WorkingDirectory=/opt/cyberfly-dev/src/cyberfly-rust-node
+Environment=CYBERFLY_CONFIG=/opt/cyberfly-dev/src/cyberfly-rust-node/deploy/profiles/%i.toml
+ExecStart=/opt/cyberfly-dev/src/cyberfly-rust-node/target/release/cyberfly-rust-node
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

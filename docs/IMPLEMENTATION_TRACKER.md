@@ -1,36 +1,16 @@
 # Implementation Tracker: Decentralized Compute & AI Inference Runtime
 
 **Branch**: `feat/decentralized-compute-ai-inference`  
-**Status**: Core implementation, E2E integration tests, host micro-benchmarks, and documentation complete; optional native C++ SDKs (`cmake`, `libclang`, `NCNN_INSTALL_DIR`), Linux KVM Firecracker runtime, and model weight downloads remain environment-dependent.
+**Latest Verified Commit Before Phase 2 Docs**: `35c364d`  
+**Status**: Security hardening (`security_regression`), idempotent metering, P2P Firecracker VM RPC, reproducible Linux native build/benchmark scripts, CI profile matrix, 7 deployment role profiles, and mobile edge opt-in policy/UI complete; live Linux Qefro native builds, real model downloads, and `/dev/kvm` acceptance runs remain **BLOCKED** pending explicit Qefro SSH authorization.
 
 ## Phase Matrix
 
 | Phase | Scope | Status | Key Modules / Artifacts | Verification |
 | :--- | :--- | :--- | :--- | :--- |
-| **Phase 0** | Architecture baseline, GraphQL/P2P compatibility contract, docs skeleton | **DONE** | [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md), [`src/graphql.rs`](../src/graphql.rs), [`src/config.rs`](../src/config.rs) | Existing GraphQL + legacy test suites pass (`48/48`) |
-| **Phase 1** | Hardware probe, model registry (including Gemma-4 E2B & EmbeddingGemma LiteRT mobile manifests), security & metering | **DONE** | [`src/hardware.rs`](../src/hardware.rs), [`src/model_registry.rs`](../src/model_registry.rs), [`src/security.rs`](../src/security.rs), [`src/metering.rs`](../src/metering.rs) | Unit tests (`61/61`) + canonical Ed25519 Sled receipt roundtrip verified |
-| **Phase 2** | Native `llama.cpp` + `mtmd` FFI sys crate, KV-slot allocator, true UTF-8 token streaming, isolated `--inference-worker` IPC | **DONE** *(code)* / **BLOCKED** *(native build on Windows host)* | [`crates/cyberfly-llama-sys/src/lib.rs`](../crates/cyberfly-llama-sys/src/lib.rs), [`src/inference_runtime/llama_backend.rs`](../src/inference_runtime/llama_backend.rs), [`src/inference_runtime/worker.rs`](../src/inference_runtime/worker.rs), [`src/inference_runtime/mod.rs`](../src/inference_runtime/mod.rs) | Default & `--no-default-features` pass (`61/61`); `--features inference-llamacpp` requires `cmake` + C++ toolchain (`libclang`) |
-| **Phase 3** | Native NCNN PP-OCRv5/v6 geometry, DB box extraction, CTC greedy decoder, reading-order pipeline | **DONE** *(code + geometry/CTC)* / **BLOCKED** *(native NCNN C++ on host)* | [`src/inference_runtime/ncnn_ocr.rs`](../src/inference_runtime/ncnn_ocr.rs) | `test_ppocr_geometry_ctc_and_reading_order_pipeline` passes; `--features inference-ncnn` requires `NCNN_INSTALL_DIR` + `libclang` |
-| **Phase 4** | Indian/code-mixed TTS normalizer, Mithi ONNX (`24 kHz`) & Supertonic 3 ONNX (`44.1 kHz`) TTS backends, WAV encoder | **IMPLEMENTED / UNIT TESTED** *(live `.onnx` weights absent on host)* | [`src/inference_runtime/tts_normalize.rs`](../src/inference_runtime/tts_normalize.rs), [`src/inference_runtime/mithi_tts.rs`](../src/inference_runtime/mithi_tts.rs), [`src/inference_runtime/supertonic_tts.rs`](../src/inference_runtime/supertonic_tts.rs) | `test_mithi_indic_cod_mixed_evaluation_dataset_coverage` & `cyberfly_bench` pass; header percent-encoding verified |
-| **Phase 5** | Firecracker KVM microVM manager, jailer config, vCPU/memory metering & cleanup | **DONE** *(Linux control plane)* / **BLOCKED** *(Windows host)* | [`src/compute.rs`](../src/compute.rs) | Builds cleanly across profiles; execution requires Linux `/dev/kvm`, `firecracker`, and `jailer` |
-| **Phase 6** | Distributed P2P scheduler, Ed25519 gossip compute ads, atomic leases, `/cyberfly/compute/1` QUIC RPC + pre-commit stream failover | **DONE** | [`src/distributed_scheduler.rs`](../src/distributed_scheduler.rs), [`src/iroh_network.rs`](../src/iroh_network.rs) | `test_quic_compute_rpc_framing_and_multinode_scheduler_failover` passes; live QUIC stream failover tested |
-| **Phase 7** | OpenAI-compatible HTTP `/v1/*` API (`chat/completions`, `embeddings`, `ocr`, `audio/speech`, `compute/jobs`, `models`), SSE streaming, rate limiter, startup auto-loader | **DONE** | [`src/api_v1.rs`](../src/api_v1.rs), [`src/main.rs`](../src/main.rs), [`src/metrics.rs`](../src/metrics.rs) | `test_http_v1_end_to_end_chat_sse_embeddings_ocr_tts_auth_metering`, `test_bootstrap_installed_backends_skips_uninstalled_gracefully`, and `test_rate_limiter_returns_429_via_http` pass |
-| **Phase 8** | Verification suites, host micro-benchmarks, operator/deployment docs | **DONE** | [`tests/compute_ai_e2e.rs`](../tests/compute_ai_e2e.rs), [`examples/cyberfly_bench.rs`](../examples/cyberfly_bench.rs), [`docs/`](./) | `compute_ai_e2e` (`6/6`), lib (`61/61` x2 profiles), legacy integration suites (`48/48`), `cyberfly_bench` (`8/8` kernels) |
-
-## Verified Test Summary
-
-| Command | Result |
-| :--- | :--- |
-| `cargo check --no-default-features --lib --bins --tests --example cyberfly_bench --jobs 1` | **PASS** (exit `0`) |
-| `cargo test --no-default-features --lib --jobs 1` | **61 passed; 0 failed; 0 ignored** (`0.44s`) |
-| `cargo test --lib --jobs 1` (`inference-onnx`) | **61 passed; 0 failed; 0 ignored** (`0.14s`) |
-| `cargo test --test compute_ai_e2e --jobs 1` | **6 passed; 0 failed; 0 ignored** (`0.47s`) |
-| `cargo test --test crypto_tests --test crdt_tests --test integration_tests --test ocr_tests --test sync_tests --jobs 1` | **48 passed; 0 failed; 0 ignored** (`8 + 19 + 8 + 1 + 12`) |
-| `cargo run --example cyberfly_bench` | **8/8** micro-benchmarks measured on host (`dev` profile) |
-
-## Host / Feature Prerequisites Not Present on Current Workstation
-
-1. **`--features inference-llamacpp`**: Requires `cmake`, `libclang.dll`/LLVM, and native C++ compiler toolchain plus downloaded `.gguf` & multimodal projector weights.
-2. **`--features inference-ncnn`**: Requires `NCNN_INSTALL_DIR` and `libclang` plus PP-OCRv5/v6 `.param`/`.bin` weight files.
-3. **`--features compute-firecracker`**: Linux-only KVM microVM execution (`/dev/kvm`, `firecracker`, `jailer`).
-4. **ONNX TTS Live Audio Synthesis**: `inference-onnx` feature builds on Windows, but actual `.onnx` model weights must be fetched into the local registry before live inference.
+| **Phase 0** | Architecture baseline, GraphQL/P2P compatibility contract | **DONE** | `docs/ARCHITECTURE.md`, `src/graphql.rs`, `src/config.rs` | Legacy & GraphQL suites pass |
+| **Phase 1** | Hardware probe, model registry (`supertonic-3`, `mithi-tiny`, `pp-ocrv5-6-ncnn`, `LiteRT-LM`), security & metering | **DONE** | `src/security.rs`, `src/metering.rs`, `src/model_registry.rs` | `cargo test --lib` (**62/62**), `security_regression` (**4/4**) |
+| **Phase 2A** | Security audit fixes (tenant key binding, SSRF guard, image-bomb bounds, `pdftoppm` sandbox, prompt escaping, `0o600` keys) | **DONE** | `src/security.rs`, `src/inference_runtime/ncnn_ocr.rs`, `src/inference_runtime/llama_backend.rs` | `security_regression` (**4/4**) + `compute_ai_e2e` (**6/6**) |
+| **Phase 2B** | Reproducible Linux build, model downloader, KVM setup, 3-node harness, benchmark runner, CI profiles, 7 TOML profiles | **DONE** *(automation)* / **BLOCKED** *(Qefro SSH)* | `scripts/*.sh`, `.github/workflows/ci-profiles.yml`, `deploy/profiles/*.toml`, `deploy/systemd/cyberfly-node@.service` | Scripts syntax-verified; live Qefro execution pending SSH auth |
+| **Phase 2C** | Mobile edge opt-in LiteRT-LM policy & Android telemetry channel | **DONE** *(policy & UI)* / **PENDING** *(device AAR)* | `mobile-node/rust/src/inference.rs`, `mobile-node/lib/screens/settings_screen.dart`, `MainActivity.kt` | Rust `inference` unit tests |
+| **Phase 2D** | Phase 2 engineering & acceptance reports | **DONE** | `docs/NATIVE_BUILD_REPORT.md` .. `docs/PRODUCTION_READINESS_REPORT.md` | Cross-checked strictly against observed test results |

@@ -1,0 +1,37 @@
+[node]
+name = "cyberfly-full-ai-1"
+region = "auto"
+role = "inference"
+data_dir = "/opt/cyberfly-dev/data/full-ai"
+
+[resources]
+reserved_system_ram_bytes = 4294967296
+max_disk_bytes = 107374182400
+max_concurrent_inference = 4
+operation_timeout_secs = 180
+
+[inference]
+enabled = true
+worker_isolation = true
+max_worker_restarts = 5
+request_queue_depth = 64
+
+[inference.llama]
+enabled = true
+default_chat_model = "gemma-4-e4b-it"
+default_embedding_model = "embeddinggemma-2"
+context_length = 8192
+enable_mmproj = true
+
+[inference.ocr]
+enabled = true
+default_profile = "v6_small"
+max_pdf_pages = 50
+
+[inference.tts]
+enabled = true
+mithi_enabled = true
+supertonic_enabled = true
+
+[compute]
+enabled = false

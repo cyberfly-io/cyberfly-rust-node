@@ -1,0 +1,33 @@
+[node]
+name = "cyberfly-firecracker-1"
+region = "auto"
+role = "compute"
+data_dir = "/opt/cyberfly-dev/data/compute-worker"
+
+[resources]
+reserved_system_ram_bytes = 4294967296
+max_concurrent_inference = 0
+max_concurrent_vms = 4
+operation_timeout_secs = 120
+
+[inference]
+enabled = false
+
+[compute]
+enabled = true
+firecracker_bin = "/opt/cyberfly-dev/firecracker/bin/firecracker"
+jailer_bin = "/opt/cyberfly-dev/firecracker/bin/jailer"
+use_jailer = true
+runtime_dir = "/opt/cyberfly-dev/firecracker/runtime"
+default_vcpu = 1
+default_ram_mb = 512
+max_vcpu_per_vm = 4
+max_ram_mb_per_vm = 4096
+max_vms = 4
+default_lease_secs = 900
+max_lease_secs = 3600
+network_cidr = "172.16.0.0/24"
+
+[security]
+require_auth = true
+audit_log_enabled = true

@@ -1,0 +1,56 @@
+name: Build and Test Profiles
+
+on:
+  push:
+    branches: [main, feat/decentralized-compute-ai-inference]
+  pull_request:
+    branches: [main, feat/decentralized-compute-ai-inference]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  profile-matrix:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: storage-only
+            flags: --no-default-features
+          - name: default-onnx
+            flags: ""
+          - name: firecracker-control
+            flags: --no-default-features --features compute-firecracker
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system build deps
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check examples
+        run: cargo check ${{ matrix.flags }} --examples --jobs 2
+      - name: Run unit tests
+        run: cargo test ${{ matrix.flags }} --lib --jobs 2
+      - name: Run security and E2E integration suites
+        run: cargo test ${{ matrix.flags }} --test security_regression --test compute_ai_e2e --jobs 2
+
+  native-linux-full:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native deps (cmake, clang, poppler)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config clang libclang-dev libssl-dev poppler-utils
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build NCNN & check full native features
+        run: |
+          git clone --depth 1 --branch 20241226 https://github.com/Tencent/ncnn.git /tmp/ncnn
+          cmake -S /tmp/ncnn -B /tmp/ncnn/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/tmp/ncnn-install -DNCNN_VULKAN=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TOOLS=OFF
+          cmake --build /tmp/ncnn/build -j$(nproc)
+          cmake --install /tmp/ncnn/build
+          export NCNN_INSTALL_DIR=/tmp/ncnn-install
+          cargo check --features "inference-llamacpp,inference-ncnn,inference-onnx,inference-pdf,compute-firecracker"

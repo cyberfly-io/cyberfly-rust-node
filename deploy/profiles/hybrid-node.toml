@@ -1,0 +1,39 @@
+[node]
+name = "cyberfly-hybrid-1"
+region = "auto"
+role = "hybrid"
+data_dir = "/opt/cyberfly-dev/data/hybrid"
+
+[resources]
+reserved_system_ram_bytes = 4294967296
+max_disk_bytes = 107374182400
+max_concurrent_inference = 4
+max_concurrent_vms = 2
+operation_timeout_secs = 180
+
+[inference]
+enabled = true
+worker_isolation = true
+
+[inference.llama]
+enabled = true
+context_length = 8192
+enable_mmproj = true
+
+[inference.ocr]
+enabled = true
+default_profile = "v6_small"
+
+[inference.tts]
+enabled = true
+mithi_enabled = true
+supertonic_enabled = true
+
+[compute]
+enabled = true
+use_jailer = true
+max_vms = 2
+
+[security]
+require_auth = true
+audit_log_enabled = true
