@@ -66,3 +66,25 @@ cargo build --locked "${CARGO_FLAGS[@]}" \
 echo "[5/5] Build complete:"
 ls -lh "target/${PROFILE}/cyberfly-rust-node"
 echo "NCNN runtime libraries: $NCNN_INSTALL_DIR/lib (retain with the release)"
+
+# Link the exact feature set used by each shipped deployment profile.
+if [[ "$PROFILE" == release ]]; then
+  for config in deploy/profiles/*.toml; do
+    role=$(basename "$config" .toml)
+    case "$role" in
+      storage-only|gateway-scheduler) features="" ;;
+      llm-worker) features=inference-llamacpp ;;
+      ocr-tts-worker) features=inference-ncnn,inference-onnx,inference-pdf ;;
+      full-ai-worker) features=inference-llamacpp,inference-ncnn,inference-onnx,inference-pdf ;;
+      firecracker-worker) features=compute-firecracker ;;
+      hybrid-node) features=inference-llamacpp,inference-ncnn,inference-onnx,inference-pdf,compute-firecracker,jemalloc ;;
+      *) echo "Unknown deployment profile: $role" >&2; exit 1 ;;
+    esac
+    flags=(--no-default-features)
+    if [[ -n "$features" ]]; then flags+=(--features "$features"); fi
+    cargo build --locked --release --bin cyberfly-rust-node "${flags[@]}"
+    test -x target/release/cyberfly-rust-node
+    echo "Release linked: $role ($features)"
+    sha256sum target/release/cyberfly-rust-node
+  done
+fi
