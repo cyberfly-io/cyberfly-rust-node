@@ -70,6 +70,7 @@ fn main() {
             .arg("llama")
             .arg("mtmd")
             .arg("--parallel")
+            .arg(env::var("NUM_JOBS").unwrap_or_else(|_| "2".into()))
             .status()
             .expect("Failed to build llama.cpp");
         if !build_status.success() {

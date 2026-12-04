@@ -1,0 +1,284 @@
+{
+  "title": "CyberFly private operations",
+  "uid": "cyberfly-ops",
+  "schemaVersion": 39,
+  "version": 1,
+  "time": {
+    "from": "now-3h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Node availability",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"cyberfly\"}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Connected peers",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "network_peers_connected"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Generated tokens per second",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(cyberfly_runtime_tokens_generated_total[5m])"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Runtime p95 latency (ms)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, instance) (rate(cyberfly_runtime_execution_latency_ms_bucket[5m])))"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Failed requests per second",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(cyberfly_runtime_requests_failed_total[5m])"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Worker restarts in 15 minutes",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(cyberfly_runtime_worker_restarts_total[15m])"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "VM records reported active",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "cyberfly_compute_vms_active"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Active leases",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "cyberfly_distributed_leases_active"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Storage reads per second",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(storage_reads_total[5m])"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "GraphQL operations per second",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance,operation) (rate(graphql_requests_total[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Open circuit breakers",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance) (circuit_breaker_state{state=\"open\"})"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Average peer reputation",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "avg by(instance) (peer_reputation_score)"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "CPU busy fraction",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "1 - avg by(instance) (rate(node_cpu_seconds_total{mode=\"idle\"}[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Memory available (bytes)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "node_memory_MemAvailable_bytes"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "title": "Filesystem available (bytes)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 56,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "node_filesystem_avail_bytes{fstype!~\"tmpfs|overlay\"}"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "title": "Receive bandwidth (bytes/s)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 56,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(node_network_receive_bytes_total{device!=\"lo\"}[5m])"
+        }
+      ]
+    }
+  ]
+}

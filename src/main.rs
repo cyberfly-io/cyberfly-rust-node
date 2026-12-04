@@ -191,7 +191,7 @@ async fn main() -> Result<()> {
     // Initialize single shared Iroh node</parameter>
     // Initialize single shared Iroh node
     tracing::info!("Initializing shared Iroh node...");
-    let data_dir = std::path::PathBuf::from("./data/iroh");
+    let data_dir = std::path::PathBuf::from(&config.node.data_dir);
     tokio::fs::create_dir_all(&data_dir).await?;
 
     // Load or generate secret key for persistent identity
@@ -230,11 +230,9 @@ async fn main() -> Result<()> {
         }
     };
 
-    // Use fixed port 31001 for predictable peer-to-peer connectivity
-    let bind_addr = std::net::SocketAddrV4::new(
-        std::net::Ipv4Addr::UNSPECIFIED, // 0.0.0.0 - listen on all interfaces
-        31001,                           // Fixed port for bootstrap configuration
-    );
+    let bind_addr = std::env::var("IROH_BIND_ADDR")
+        .unwrap_or_else(|_| "0.0.0.0:31001".to_owned())
+        .parse::<std::net::SocketAddrV4>()?;
     let dht_discovery = DhtAddressLookup::builder();
     let mdns = MdnsAddressLookup::builder();
 
@@ -248,7 +246,7 @@ async fn main() -> Result<()> {
         .address_lookup(dht_discovery)
         .address_lookup(mdns)
         .relay_mode(iroh::RelayMode::Default) // Use n0's default relay servers for NAT traversal
-        .bind_addr(std::net::SocketAddr::V4(bind_addr))? // Bind to fixed port 31001 for bootstrap peer connectivity
+        .bind_addr(std::net::SocketAddr::V4(bind_addr))?
         .bind()
         .await?;
 

@@ -12,3 +12,7 @@
 | **Phase 2B** | Reproducible Linux scripts, CI profile matrix, 7 TOML profiles, systemd unit | **DONE** *(automation)* / **BLOCKED** *(Qefro SSH)* | [`docs/DEPLOYMENT_AND_OPERATIONS.md`](./DEPLOYMENT_AND_OPERATIONS.md), `scripts/*.sh`, `deploy/profiles/*.toml` | 7/7 TOMLs validated; Qefro live run pending SSH |
 | **Phase 2C** | Mobile edge opt-in LiteRT-LM policy & settings in `cyberfly-waft` (replacing retired `mobile-node`) | **DONE** *(policy & Waft UI)* / **PENDING** *(device runtime)* | [`docs/PHASE2_ACCEPTANCE_REPORT.md`](./PHASE2_ACCEPTANCE_REPORT.md), [`cyberfly-io/cyberfly-waft`](https://github.com/cyberfly-io/cyberfly-waft) | `cargo test -p cyberfly-node` + `cargo check -p cyberfly-app`; physical device runtime pending |
 | **Phase 2D** | Consolidated benchmarks & readiness reports | **DONE** | [`docs/BENCHMARKS.md`](./BENCHMARKS.md), [`docs/PHASE2_ACCEPTANCE_REPORT.md`](./PHASE2_ACCEPTANCE_REPORT.md) | Cross-checked strictly against observed results |
+
+## 2026-12-04 release verification
+
+See [production readiness tracker](PRODUCTION_READINESS_TRACKER.md) for the current evidence and [release decision](FINAL_PRODUCTION_READINESS_REPORT.md) for product-specific gates.

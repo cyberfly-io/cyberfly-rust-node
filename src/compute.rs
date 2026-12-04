@@ -440,6 +440,9 @@ impl ComputeVmManager {
 
     /// Provision and launch a MicroVM on Linux KVM hosts.
     pub async fn launch_vm(&self, req: VmLaunchRequest) -> Result<VmInstanceRecord, DbError> {
+        if !self.use_jailer {
+            return Err(DbError::ConfigError("Firecracker launch requires Jailer isolation".into()));
+        }
         let spec = self.prepare_machine_spec(&req)?;
         let cfg_json = Self::render_firecracker_config_json(&spec);
         let cfg_file = spec.workspace_dir.join("vm_config.json");
@@ -462,7 +465,7 @@ impl ComputeVmManager {
                 ));
             }
 
-            let mut cmd = if self.use_jailer {
+            let mut cmd = {
                 let resolved_jailer = resolve_executable_path(&self.jailer_bin).ok_or_else(|| {
                     let _ = std::fs::remove_dir_all(&spec.workspace_dir);
                     DbError::ConfigError(format!(
@@ -503,13 +506,6 @@ impl ComputeVmManager {
                     "--config-file",
                     &cfg_file.to_string_lossy(),
                 ]);
-                c
-            } else {
-                let mut c = tokio::process::Command::new(&self.firecracker_bin);
-                c.arg("--api-sock")
-                    .arg(&spec.api_socket_path)
-                    .arg("--config-file")
-                    .arg(&cfg_file);
                 c
             };
 
@@ -640,7 +636,7 @@ mod tests {
         let k_sha = hex::encode(Sha256::digest(b"fake-elf-kernel"));
         let r_sha = hex::encode(Sha256::digest(b"fake-ext4-rootfs"));
 
-        let mgr = ComputeVmManager::new(
+        let mut mgr = ComputeVmManager::new(
             dir.path().join("vms"),
             "firecracker",
             "jailer",
@@ -676,5 +672,8 @@ mod tests {
         let json = ComputeVmManager::render_firecracker_config_json(&spec);
         assert_eq!(json["machine-config"]["vcpu_count"], 1);
         assert_eq!(json["drives"][0]["is_root_device"], true);
+        mgr.use_jailer = false;
+        let error = mgr.launch_vm(good_req).await.unwrap_err();
+        assert!(error.to_string().contains("requires Jailer isolation"));
     }
 }
