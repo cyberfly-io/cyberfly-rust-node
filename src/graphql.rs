@@ -3392,14 +3392,14 @@ pub type ApiSchema = Schema<QueryRoot, MutationRoot, SubscriptionRoot>;
 
 pub async fn create_server(
     storage: RedisStorage,
-    ipfs: IpfsStorage, // Now passed in from main with shared network
+    ipfs: IpfsStorage,
     sync_manager: Option<SyncManager>,
-    endpoint: Option<iroh::Endpoint>, // Pass Endpoint instead of wrapped IrohNetwork
-    discovered_peers: Option<Arc<dashmap::DashMap<iroh::EndpointId, (chrono::DateTime<chrono::Utc>, Option<std::net::SocketAddr>)>>>, // Discovered peers map with addresses
-    iroh_network: Option<Arc<tokio::sync::Mutex<IrohNetwork>>>, // Pass IrohNetwork for dial_peer
-    peer_registry: Option<Arc<PeerRegistry>>, // New: Centralized peer registry
-    network_resilience: Option<Arc<crate::network_resilience::NetworkResilience>>, // Network resilience (circuit breaker, reputation, bandwidth)
-    relay_url: Option<String>, // Relay URL for node info
+    endpoint: Option<iroh::Endpoint>,
+    discovered_peers: Option<Arc<dashmap::DashMap<iroh::EndpointId, (chrono::DateTime<chrono::Utc>, Option<std::net::SocketAddr>)>>>,
+    iroh_network: Option<Arc<tokio::sync::Mutex<IrohNetwork>>>,
+    peer_registry: Option<Arc<PeerRegistry>>,
+    network_resilience: Option<Arc<crate::network_resilience::NetworkResilience>>,
+    relay_url: Option<String>,
     mqtt_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::mqtt_bridge::GossipToMqttMessage>>,
     mqtt_to_gossip_tx: Option<
         tokio::sync::mpsc::UnboundedSender<crate::mqtt_bridge::MqttToGossipMessage>,
@@ -3408,6 +3408,49 @@ pub async fn create_server(
     message_broadcast: Option<broadcast::Sender<MessageEvent>>,
     sync_outbound: Option<tokio::sync::mpsc::UnboundedSender<crate::sync::SyncMessage>>,
     inference_scheduler: Option<Arc<crate::inference::InferenceScheduler>>,
+) -> Result<Router> {
+    create_server_with_security(
+        storage,
+        ipfs,
+        sync_manager,
+        endpoint,
+        discovered_peers,
+        iroh_network,
+        peer_registry,
+        network_resilience,
+        relay_url,
+        mqtt_tx,
+        mqtt_to_gossip_tx,
+        mqtt_store,
+        message_broadcast,
+        sync_outbound,
+        inference_scheduler,
+        &[],
+        32 * 1024 * 1024,
+    )
+    .await
+}
+
+pub async fn create_server_with_security(
+    storage: RedisStorage,
+    ipfs: IpfsStorage,
+    sync_manager: Option<SyncManager>,
+    endpoint: Option<iroh::Endpoint>,
+    discovered_peers: Option<Arc<dashmap::DashMap<iroh::EndpointId, (chrono::DateTime<chrono::Utc>, Option<std::net::SocketAddr>)>>>,
+    iroh_network: Option<Arc<tokio::sync::Mutex<IrohNetwork>>>,
+    peer_registry: Option<Arc<PeerRegistry>>,
+    network_resilience: Option<Arc<crate::network_resilience::NetworkResilience>>,
+    relay_url: Option<String>,
+    mqtt_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::mqtt_bridge::GossipToMqttMessage>>,
+    mqtt_to_gossip_tx: Option<
+        tokio::sync::mpsc::UnboundedSender<crate::mqtt_bridge::MqttToGossipMessage>,
+    >,
+    mqtt_store: Option<crate::mqtt_bridge::MqttMessageStore>,
+    message_broadcast: Option<broadcast::Sender<MessageEvent>>,
+    sync_outbound: Option<tokio::sync::mpsc::UnboundedSender<crate::sync::SyncMessage>>,
+    inference_scheduler: Option<Arc<crate::inference::InferenceScheduler>>,
+    cors_allowed_origins: &[String],
+    max_body_bytes: usize,
 ) -> Result<Router> {
     // Initialize start time when server is created (not on first request)
     let _ = get_start_time();
@@ -3483,12 +3526,27 @@ pub async fn create_server(
 
     let schema = schema_builder.finish();
 
-    // Configure CORS to allow requests from the frontend
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any)
-        .expose_headers(Any);
+    // Configure CORS: use explicit allowlist when provided; restrict exposed headers cleanly
+    let cors = if !cors_allowed_origins.is_empty() && !cors_allowed_origins.iter().any(|o| o.trim() == "*") {
+        let origins: Vec<axum::http::HeaderValue> = cors_allowed_origins
+            .iter()
+            .filter_map(|o| axum::http::HeaderValue::from_str(o.trim()).ok())
+            .collect();
+        CorsLayer::new()
+            .allow_origin(origins)
+            .allow_methods([
+                axum::http::Method::GET,
+                axum::http::Method::POST,
+                axum::http::Method::DELETE,
+                axum::http::Method::OPTIONS,
+            ])
+            .allow_headers(Any)
+    } else {
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any)
+    };
 
     // Create combined app state
     let app_state = AppState {
@@ -3509,6 +3567,7 @@ pub async fn create_server(
         .route("/blobs/upload", post(blob_upload_handler))
         .route("/blobs/upload/", post(blob_upload_handler))
         .route("/blobs/{hash}", get(blob_download_handler))
+        .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes.clamp(1024 * 1024, 64 * 1024 * 1024)))
         .layer(cors)
         .layer(TraceLayer::new_for_http())  // Add request tracing
         .with_state(app_state);

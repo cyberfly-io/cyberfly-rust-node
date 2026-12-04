@@ -12,7 +12,7 @@ use sled::Db;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use tokio::sync::RwLock;
+use std::sync::RwLock;
 use tracing::{info, warn};
 
 const MANIFEST_TREE: &str = "model_manifests_v1";
@@ -80,6 +80,7 @@ pub struct ModelRegistry {
     models_root: PathBuf,
     max_disk_bytes: u64,
     trusted_publishers: RwLock<HashSet<String>>,
+    require_signed_models: bool,
 }
 
 impl ModelRegistry {
@@ -88,6 +89,23 @@ impl ModelRegistry {
         models_root: impl Into<PathBuf>,
         max_disk_bytes: u64,
         trusted_publishers: Vec<String>,
+    ) -> Result<Self, DbError> {
+        let require_signed_models = !trusted_publishers.is_empty();
+        Self::open_with_policy(
+            db,
+            models_root,
+            max_disk_bytes,
+            trusted_publishers,
+            require_signed_models,
+        )
+    }
+
+    pub fn open_with_policy(
+        db: Db,
+        models_root: impl Into<PathBuf>,
+        max_disk_bytes: u64,
+        trusted_publishers: Vec<String>,
+        require_signed_models: bool,
     ) -> Result<Self, DbError> {
         let root = models_root.into();
         std::fs::create_dir_all(&root)?;
@@ -101,6 +119,7 @@ impl ModelRegistry {
             models_root: root,
             max_disk_bytes,
             trusted_publishers: RwLock::new(set),
+            require_signed_models,
         };
         reg.seed_builtin_catalog()?;
         Ok(reg)
@@ -111,10 +130,9 @@ impl ModelRegistry {
     }
 
     pub async fn add_trusted_publisher(&self, pubkey_hex: String) {
-        self.trusted_publishers
-            .write()
-            .await
-            .insert(pubkey_hex.to_ascii_lowercase());
+        if let Ok(mut guard) = self.trusted_publishers.write() {
+            guard.insert(pubkey_hex.to_ascii_lowercase());
+        }
     }
 
     /// Sign a manifest deterministically with `SigningKey` (clears signature fields during hashing).
@@ -129,8 +147,7 @@ impl ModelRegistry {
         Ok(())
     }
 
-    /// Verify Ed25519 manifest signature; checks trusted publisher list when non-empty.
-    pub async fn verify_manifest_signature(&self, manifest: &ModelManifest) -> Result<(), DbError> {
+    fn verify_manifest_signature_sync(&self, manifest: &ModelManifest) -> Result<(), DbError> {
         let pub_hex = manifest
             .publisher_pubkey_hex
             .as_deref()
@@ -140,7 +157,15 @@ impl ModelRegistry {
             .as_deref()
             .ok_or_else(|| DbError::InvalidData("Manifest missing signature_hex".into()))?;
 
-        let trusted = self.trusted_publishers.read().await;
+        let trusted = self
+            .trusted_publishers
+            .read()
+            .map_err(|_| DbError::InternalError("Trusted publisher lock poisoned".into()))?;
+        if self.require_signed_models && trusted.is_empty() {
+            return Err(DbError::AuthError(
+                "Signed models required but trusted_publishers allowlist is empty".into(),
+            ));
+        }
         if !trusted.is_empty() && !trusted.contains(&pub_hex.to_ascii_lowercase()) {
             return Err(DbError::AuthError(format!(
                 "Untrusted model publisher key: {}",
@@ -170,11 +195,20 @@ impl ModelRegistry {
             .map_err(|e| DbError::AuthError(format!("Manifest signature invalid: {}", e)))
     }
 
-    /// Register or update a manifest after verifying signature when present (or requiring signature if publishers configured).
+    /// Verify Ed25519 manifest signature; checks trusted publisher list when non-empty.
+    pub async fn verify_manifest_signature(&self, manifest: &ModelManifest) -> Result<(), DbError> {
+        self.verify_manifest_signature_sync(manifest)
+    }
+
+    /// Register or update a manifest after verifying signature when present (or requiring signature if publishers/policy enabled).
     pub async fn register_manifest(&self, manifest: ModelManifest) -> Result<(), DbError> {
-        let has_trusted = !self.trusted_publishers.read().await.is_empty();
-        if manifest.signature_hex.is_some() || has_trusted {
-            self.verify_manifest_signature(&manifest).await?;
+        let has_trusted = self
+            .trusted_publishers
+            .read()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false);
+        if manifest.signature_hex.is_some() || has_trusted || self.require_signed_models {
+            self.verify_manifest_signature_sync(&manifest)?;
         }
         self.store_manifest_unchecked(&manifest)
     }
@@ -257,15 +291,24 @@ impl ModelRegistry {
         manifest: &ModelManifest,
         staged_dir: &Path,
     ) -> Result<InstalledModelRecord, DbError> {
+        let has_trusted = self
+            .trusted_publishers
+            .read()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false);
+        if manifest.signature_hex.is_some() || has_trusted || self.require_signed_models {
+            self.verify_manifest_signature_sync(manifest)?;
+        }
+
         let mut total_bytes = 0u64;
         for asset in &manifest.files {
-            if !asset.required && !staged_dir.join(&asset.relative_path).exists() {
+            let file_path = sanitize_join(staged_dir, &asset.relative_path)?;
+            if !asset.required && !file_path.exists() {
                 continue;
             }
             if asset.role == "mmproj" || asset.role == "speculative" {
                 Self::validate_aux_asset_compatibility(manifest, asset)?;
             }
-            let file_path = sanitize_join(staged_dir, &asset.relative_path)?;
             if !file_path.is_file() {
                 return Err(DbError::NotFound(format!(
                     "Required model file missing: {}",
@@ -519,17 +562,32 @@ fn sanitize_component(name: &str) -> String {
 
 fn sanitize_join(base: &Path, rel: &str) -> Result<PathBuf, DbError> {
     let rel_path = Path::new(rel);
-    if rel_path.is_absolute()
+    if rel_path.is_empty()
+        || rel_path.is_absolute()
         || rel_path
             .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
     {
         return Err(DbError::InvalidData(format!(
             "Unsafe relative artifact path: {}",
             rel
         )));
     }
-    Ok(base.join(rel_path))
+    let joined = base.join(rel_path);
+    // Walk existing path components to reject symlinks inside staged directories
+    let mut probe = base.to_path_buf();
+    for comp in rel_path.components() {
+        probe.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&probe) {
+            if meta.file_type().is_symlink() {
+                return Err(DbError::AuthError(format!(
+                    "Symlink component disallowed in artifact path: {}",
+                    rel
+                )));
+            }
+        }
+    }
+    Ok(joined)
 }
 
 fn current_time_ms() -> u64 {

@@ -1,6 +1,7 @@
 //! Decentralized capability advertisement, replay-protected gossip state,
 //! atomic execution leases, and resource-aware P2P scheduler.
 
+use crate::compute::{ApprovedVmLaunchRequest, ComputeVmManager, VmPublicInstanceView};
 use crate::error::DbError;
 use crate::hardware::GpuBackend;
 use crate::inference_runtime::{
@@ -18,8 +19,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tracing::{debug, info, warn};
+
+const PEER_SEQ_TREE: &str = "scheduler_peer_seqs_v1";
+const MAX_TRACKED_PEERS: usize = 4096;
+const MAX_CONCURRENT_QUIC_STREAMS: usize = 256;
 
 /// Dedicated Iroh Gossip topic for signed compute & AI capability advertisements.
 pub const CYBERFLY_COMPUTE_ADS_TOPIC_BYTES: [u8; 32] = *b"cyberfly-compute-ads-v1-0000000!";
@@ -199,6 +204,14 @@ pub struct ScoredCandidate {
     pub advertisement: NodeAdvertisement,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseKind {
+    #[default]
+    Inference,
+    Vm,
+}
+
 /// Atomic reservation lease granted by a worker node before inference/compute starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionLease {
@@ -206,12 +219,52 @@ pub struct ExecutionLease {
     pub request_id: String,
     pub worker_node_id: String,
     pub client_id: String,
+    #[serde(default)]
+    pub kind: LeaseKind,
     pub model_id: Option<String>,
     pub reserved_ram_bytes: u64,
     pub reserved_slots: u32,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub signature_hex: Option<String>,
+}
+
+impl ExecutionLease {
+    /// Verify Ed25519 signature and expiration timestamp of this lease.
+    pub fn verify(&self, expected_worker_id: Option<&str>, now_ms: u64) -> Result<(), DbError> {
+        if let Some(exp_worker) = expected_worker_id {
+            if self.worker_node_id != exp_worker {
+                return Err(DbError::AuthError(format!(
+                    "Lease issued for '{}' cannot be used on '{}'",
+                    self.worker_node_id, exp_worker
+                )));
+            }
+        }
+        if now_ms > self.expires_at_ms {
+            return Err(DbError::TimeoutError("Execution lease expired".into()));
+        }
+        let sig_hex = self
+            .signature_hex
+            .as_deref()
+            .ok_or_else(|| DbError::SignatureError("Execution lease missing signature".into()))?;
+        let ep: EndpointId = self
+            .worker_node_id
+            .parse()
+            .map_err(|_| DbError::SignatureError("Lease worker_node_id not valid EndpointId".into()))?;
+        let vk = VerifyingKey::from_bytes(ep.as_bytes())
+            .map_err(|e| DbError::SignatureError(e.to_string()))?;
+        let sig_bytes: [u8; 64] = hex::decode(sig_hex)
+            .map_err(|e| DbError::SignatureError(e.to_string()))?
+            .try_into()
+            .map_err(|_| DbError::SignatureError("Lease signature must be 64 bytes".into()))?;
+        let sig = Signature::from_bytes(&sig_bytes);
+
+        let mut canonical = self.clone();
+        canonical.signature_hex = None;
+        let payload = serde_json::to_vec(&canonical)?;
+        vk.verify(&payload, &sig)
+            .map_err(|e| DbError::SignatureError(format!("Invalid lease signature: {}", e)))
+    }
 }
 
 /// Enforces atomic local resource capacity & lease expiration to prevent oversubscription.
@@ -303,6 +356,7 @@ impl LeaseAdmissionController {
             request_id,
             worker_node_id: worker_id,
             client_id,
+            kind: if is_vm { LeaseKind::Vm } else { LeaseKind::Inference },
             model_id,
             reserved_ram_bytes: ram_bytes,
             reserved_slots: slots,
@@ -322,16 +376,39 @@ impl LeaseAdmissionController {
         if let Some(l) = leases.remove(lease_id) {
             self.reserved_ram
                 .fetch_sub(l.reserved_ram_bytes, Ordering::SeqCst);
-            if l.model_id.is_none() {
-                self.reserved_vm_slots
-                    .fetch_sub(l.reserved_slots, Ordering::SeqCst);
-            } else {
-                self.reserved_slots
-                    .fetch_sub(l.reserved_slots, Ordering::SeqCst);
+            match l.kind {
+                LeaseKind::Vm => {
+                    self.reserved_vm_slots
+                        .fetch_sub(l.reserved_slots, Ordering::SeqCst);
+                }
+                LeaseKind::Inference => {
+                    self.reserved_slots
+                        .fetch_sub(l.reserved_slots, Ordering::SeqCst);
+                }
             }
             return true;
         }
         false
+    }
+
+    pub async fn validate_active_lease(
+        &self,
+        lease_id: &str,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<ExecutionLease, DbError> {
+        let leases = self.active_leases.lock().await;
+        let lease = leases
+            .get(lease_id)
+            .ok_or_else(|| DbError::AuthError(format!("Unknown or released lease '{}'", lease_id)))?
+            .clone();
+        if lease.request_id != request_id {
+            return Err(DbError::AuthError("Lease request_id mismatch".into()));
+        }
+        if now_ms > lease.expires_at_ms {
+            return Err(DbError::TimeoutError("Execution lease expired".into()));
+        }
+        Ok(lease)
     }
 
     pub async fn reap_expired(&self, now_ms: u64) -> usize {
@@ -350,12 +427,15 @@ impl LeaseAdmissionController {
             if let Some(l) = leases.remove(&id) {
                 self.reserved_ram
                     .fetch_sub(l.reserved_ram_bytes, Ordering::SeqCst);
-                if l.model_id.is_none() {
-                    self.reserved_vm_slots
-                        .fetch_sub(l.reserved_slots, Ordering::SeqCst);
-                } else {
-                    self.reserved_slots
-                        .fetch_sub(l.reserved_slots, Ordering::SeqCst);
+                match l.kind {
+                    LeaseKind::Vm => {
+                        self.reserved_vm_slots
+                            .fetch_sub(l.reserved_slots, Ordering::SeqCst);
+                    }
+                    LeaseKind::Inference => {
+                        self.reserved_slots
+                            .fetch_sub(l.reserved_slots, Ordering::SeqCst);
+                    }
                 }
                 warn!(lease_id = %id, "Reaped expired execution lease");
             }
@@ -364,11 +444,12 @@ impl LeaseAdmissionController {
     }
 }
 
-/// Decentralized cluster peer directory & candidate scorer.
+/// Decentralized cluster peer directory & candidate scorer with restart-persistent sequence tracking.
 pub struct DistributedScheduler {
     peers: DashMap<String, NodeAdvertisement>,
     last_sequences: DashMap<String, u64>,
     quarantined: DashMap<String, u64>,
+    state_db: Option<sled::Db>,
 }
 
 impl Default for DistributedScheduler {
@@ -383,6 +464,28 @@ impl DistributedScheduler {
             peers: DashMap::new(),
             last_sequences: DashMap::new(),
             quarantined: DashMap::new(),
+            state_db: None,
+        }
+    }
+
+    /// Create a scheduler backed by Sled so monotonic sequence anti-replay persists across restarts.
+    pub fn with_state_db(db: sled::Db) -> Self {
+        let last_sequences = DashMap::new();
+        if let Ok(tree) = db.open_tree(PEER_SEQ_TREE) {
+            for item in tree.iter().flatten() {
+                if let (Ok(node_id), Ok(seq_bytes)) =
+                    (std::str::from_utf8(&item.0), item.1.as_ref().try_into())
+                {
+                    let seq = u64::from_be_bytes(seq_bytes);
+                    last_sequences.insert(node_id.to_string(), seq);
+                }
+            }
+        }
+        Self {
+            peers: DashMap::new(),
+            last_sequences,
+            quarantined: DashMap::new(),
+            state_db: Some(db),
         }
     }
 
@@ -397,7 +500,7 @@ impl DistributedScheduler {
     }
 
     /// Ingest already-verified advertisement (used for self-registration or tests).
-    pub fn ingest_verified_advertisement(&self, ad: NodeAdvertisement) -> Result<(), DbError> {
+    pub fn ingest_verified_advertisement(&self, mut ad: NodeAdvertisement) -> Result<(), DbError> {
         if let Some(prev_seq) = self.last_sequences.get(&ad.node_id) {
             if ad.sequence_no <= *prev_seq {
                 return Err(DbError::InvalidData(format!(
@@ -406,7 +509,37 @@ impl DistributedScheduler {
                 )));
             }
         }
+        // Sanitize untrusted self-reported pricing / slot metrics
+        if !ad.pricing.price_per_1k_tokens.is_finite() || ad.pricing.price_per_1k_tokens < 0.0 {
+            ad.pricing.price_per_1k_tokens = 1000.0;
+        }
+        if !ad.pricing.price_per_vcpu_hour.is_finite() || ad.pricing.price_per_vcpu_hour < 0.0 {
+            ad.pricing.price_per_vcpu_hour = 1000.0;
+        }
+        ad.free_inference_slots = ad.free_inference_slots.min(1024);
+        ad.free_vm_slots = ad.free_vm_slots.min(256);
+
+        if self.peers.len() >= MAX_TRACKED_PEERS && !self.peers.contains_key(&ad.node_id) {
+            let oldest = self.peers.iter().next().map(|e| e.key().clone());
+            if let Some(k) = oldest {
+                self.peers.remove(&k);
+            }
+        }
+        if self.last_sequences.len() >= MAX_TRACKED_PEERS * 2
+            && !self.last_sequences.contains_key(&ad.node_id)
+        {
+            let first = self.last_sequences.iter().next().map(|e| e.key().clone());
+            if let Some(k) = first {
+                self.last_sequences.remove(&k);
+            }
+        }
+
         self.last_sequences.insert(ad.node_id.clone(), ad.sequence_no);
+        if let Some(ref db) = self.state_db {
+            if let Ok(tree) = db.open_tree(PEER_SEQ_TREE) {
+                let _ = tree.insert(ad.node_id.as_bytes(), &ad.sequence_no.to_be_bytes());
+            }
+        }
         debug!(node_id = %ad.node_id, models = ad.models.len(), "Updated peer compute advertisement");
         self.peers.insert(ad.node_id.clone(), ad);
         Ok(())
@@ -525,9 +658,25 @@ pub enum ComputeRpcRequest {
         model_id: String,
         input: InferenceInput,
         stream: bool,
+        #[serde(default)]
+        lease: Option<ExecutionLease>,
     },
     CancelRequest {
         request_id: String,
+    },
+    ProvisionVm {
+        request_id: String,
+        request: ApprovedVmLaunchRequest,
+        #[serde(default)]
+        lease: Option<ExecutionLease>,
+    },
+    GetVmStatus {
+        vm_id: String,
+        tenant_id: String,
+    },
+    StopVm {
+        vm_id: String,
+        tenant_id: String,
     },
 }
 
@@ -540,6 +689,14 @@ pub enum ComputeRpcResponse {
     },
     StreamChunk(StreamChunk),
     InferenceResult(RuntimeResponse),
+    VmInstance {
+        instance: VmPublicInstanceView,
+        #[serde(default)]
+        lease: Option<ExecutionLease>,
+    },
+    VmStatus {
+        instance: Option<VmPublicInstanceView>,
+    },
     Cancelled {
         request_id: String,
         accepted: bool,
@@ -599,12 +756,18 @@ where
     Ok(Some(val))
 }
 
-/// Iroh ALPN `/cyberfly/compute/1` handler serving direct QUIC inference & capacity queries.
+/// Iroh ALPN `/cyberfly/compute/1` handler serving direct QUIC inference, VM provisioning, & capacity queries.
 #[derive(Clone)]
 pub struct ComputeProtocolHandler {
     pub runtime: Arc<InferenceRuntimeManager>,
     pub admission: Arc<LeaseAdmissionController>,
     pub local_ad: Arc<RwLock<Option<NodeAdvertisement>>>,
+    pub compute_vm: Option<Arc<ComputeVmManager>>,
+    pub signing_key: Option<Arc<SigningKey>>,
+    pub require_signed_p2p: bool,
+    pub allowed_peers: Vec<String>,
+    pub remote_requesters: Arc<DashMap<String, String>>,
+    pub stream_semaphore: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for ComputeProtocolHandler {
@@ -623,23 +786,83 @@ impl ComputeProtocolHandler {
             runtime,
             admission,
             local_ad,
+            compute_vm: None,
+            signing_key: None,
+            require_signed_p2p: false,
+            allowed_peers: Vec::new(),
+            remote_requesters: Arc::new(DashMap::new()),
+            stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_QUIC_STREAMS)),
         }
+    }
+
+    pub fn with_security(
+        mut self,
+        compute_vm: Option<Arc<ComputeVmManager>>,
+        signing_key: Option<Arc<SigningKey>>,
+        require_signed_p2p: bool,
+        allowed_peers: Vec<String>,
+    ) -> Self {
+        self.compute_vm = compute_vm;
+        self.signing_key = signing_key;
+        self.require_signed_p2p = require_signed_p2p;
+        self.allowed_peers = allowed_peers;
+        self
     }
 
     async fn handle_stream(
         &self,
+        peer_id: EndpointId,
         mut send: iroh::endpoint::SendStream,
         mut recv: iroh::endpoint::RecvStream,
     ) -> Result<(), DbError> {
+        let caller_str = peer_id.to_string();
+        if !self.allowed_peers.is_empty() && !self.allowed_peers.iter().any(|p| p == &caller_str) {
+            write_rpc_frame(
+                &mut send,
+                &ComputeRpcResponse::Error {
+                    code: "peer_unauthorized".into(),
+                    message: "Caller PeerId not in p2p_allowed_peers".into(),
+                },
+            )
+            .await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+
         let Some(req): Option<ComputeRpcRequest> = read_rpc_frame(&mut recv).await? else {
             return Ok(());
         };
+        let local_worker_id = self
+            .local_ad
+            .read()
+            .await
+            .as_ref()
+            .map(|a| a.node_id.clone());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
         match req {
             ComputeRpcRequest::GetCapacity => {
                 let ad = self.local_ad.read().await.clone();
                 write_rpc_frame(&mut send, &ComputeRpcResponse::Capacity { advertisement: ad }).await?;
             }
             ComputeRpcRequest::CancelRequest { request_id } => {
+                if let Some(owner_peer) = self.remote_requesters.get(&request_id) {
+                    if owner_peer.value() != &caller_str {
+                        write_rpc_frame(
+                            &mut send,
+                            &ComputeRpcResponse::Error {
+                                code: "unauthorized".into(),
+                                message: "Only originating peer may cancel this request".into(),
+                            },
+                        )
+                        .await?;
+                        let _ = send.finish();
+                        return Ok(());
+                    }
+                }
                 let accepted = self.runtime.cancel(&request_id).await;
                 write_rpc_frame(
                     &mut send,
@@ -655,7 +878,60 @@ impl ComputeProtocolHandler {
                 model_id,
                 input,
                 stream,
+                lease,
             } => {
+                if let Some(ref l) = lease {
+                    if let Err(e) = l.verify(local_worker_id.as_deref(), now) {
+                        write_rpc_frame(
+                            &mut send,
+                            &ComputeRpcResponse::Error {
+                                code: "invalid_lease".into(),
+                                message: e.to_string(),
+                            },
+                        )
+                        .await?;
+                        let _ = send.finish();
+                        return Ok(());
+                    }
+                }
+
+                // Atomically reserve worker slot if caller didn't pre-acquire one here
+                let mut local_lease_id: Option<String> = None;
+                if lease.is_none() {
+                    if let Some(ref sk) = self.signing_key {
+                        match self
+                            .admission
+                            .try_acquire_lease(
+                                sk,
+                                request_id.clone(),
+                                caller_str.clone(),
+                                Some(model_id.clone()),
+                                0,
+                                1,
+                                false,
+                                120_000,
+                                now,
+                            )
+                            .await
+                        {
+                            Ok(l) => local_lease_id = Some(l.lease_id),
+                            Err(e) => {
+                                write_rpc_frame(
+                                    &mut send,
+                                    &ComputeRpcResponse::Error {
+                                        code: "capacity_exhausted".into(),
+                                        message: e.to_string(),
+                                    },
+                                )
+                                .await?;
+                                let _ = send.finish();
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+
+                self.remote_requesters.insert(request_id.clone(), caller_str);
                 let cancel = CancellationHandle::new();
                 let runtime_req = RuntimeRequest {
                     request_id: request_id.clone(),
@@ -729,8 +1005,204 @@ impl ComputeProtocolHandler {
                         }
                     }
                 }
+                self.remote_requesters.remove(&request_id);
+                if let Some(lid) = local_lease_id {
+                    let _ = self.admission.release_lease(&lid).await;
+                }
                 crate::metrics::RUNTIME_EXECUTION_LATENCY_MS
                     .observe(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            ComputeRpcRequest::ProvisionVm {
+                request_id,
+                request,
+                lease,
+            } => {
+                if let Some(ref l) = lease {
+                    if let Err(e) = l.verify(local_worker_id.as_deref(), now) {
+                        write_rpc_frame(
+                            &mut send,
+                            &ComputeRpcResponse::Error {
+                                code: "invalid_lease".into(),
+                                message: e.to_string(),
+                            },
+                        )
+                        .await?;
+                        let _ = send.finish();
+                        return Ok(());
+                    }
+                }
+                let Some(ref vm_mgr) = self.compute_vm else {
+                    write_rpc_frame(
+                        &mut send,
+                        &ComputeRpcResponse::Error {
+                            code: "compute_disabled".into(),
+                            message: "Firecracker compute not enabled on peer".into(),
+                        },
+                    )
+                    .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                };
+                let ram_bytes = (request.mem_size_mib as u64) * 1024 * 1024;
+                let mut acquired_lease: Option<ExecutionLease> = lease;
+                if acquired_lease.is_none() {
+                    if let Some(ref sk) = self.signing_key {
+                        match self
+                            .admission
+                            .try_acquire_lease(
+                                sk,
+                                request_id.clone(),
+                                request.tenant_id.clone(),
+                                None,
+                                ram_bytes,
+                                1,
+                                true,
+                                request.lease_duration_secs.saturating_mul(1000),
+                                now,
+                            )
+                            .await
+                        {
+                            Ok(l) => acquired_lease = Some(l),
+                            Err(e) => {
+                                write_rpc_frame(
+                                    &mut send,
+                                    &ComputeRpcResponse::Error {
+                                        code: "capacity_exhausted".into(),
+                                        message: e.to_string(),
+                                    },
+                                )
+                                .await?;
+                                let _ = send.finish();
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                let lid = acquired_lease.as_ref().map(|l| l.lease_id.clone());
+                match vm_mgr
+                    .launch_vm_approved(request, lid.clone(), local_worker_id)
+                    .await
+                {
+                    Ok(rec) => {
+                        write_rpc_frame(
+                            &mut send,
+                            &ComputeRpcResponse::VmInstance {
+                                instance: VmPublicInstanceView::from(&rec),
+                                lease: acquired_lease,
+                            },
+                        )
+                        .await?;
+                    }
+                    Err(e) => {
+                        if let Some(id) = lid {
+                            let _ = self.admission.release_lease(&id).await;
+                        }
+                        write_rpc_frame(
+                            &mut send,
+                            &ComputeRpcResponse::Error {
+                                code: "vm_launch_failed".into(),
+                                message: e.to_string(),
+                            },
+                        )
+                        .await?;
+                    }
+                }
+            }
+            ComputeRpcRequest::GetVmStatus { vm_id, tenant_id } => {
+                let Some(ref vm_mgr) = self.compute_vm else {
+                    write_rpc_frame(&mut send, &ComputeRpcResponse::VmStatus { instance: None })
+                        .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                };
+                match vm_mgr.get_instance(&vm_id) {
+                    Some(rec) if rec.tenant_id == tenant_id => {
+                        write_rpc_frame(
+                            &mut send,
+                            &ComputeRpcResponse::VmStatus {
+                                instance: Some(VmPublicInstanceView::from(&rec)),
+                            },
+                        )
+                        .await?;
+                    }
+                    Some(_) => {
+                        write_rpc_frame(
+                            &mut send,
+                            &ComputeRpcResponse::Error {
+                                code: "unauthorized".into(),
+                                message: "Tenant does not own VM instance".into(),
+                            },
+                        )
+                        .await?;
+                    }
+                    None => {
+                        write_rpc_frame(&mut send, &ComputeRpcResponse::VmStatus { instance: None })
+                            .await?;
+                    }
+                }
+            }
+            ComputeRpcRequest::StopVm { vm_id, tenant_id } => {
+                let Some(ref vm_mgr) = self.compute_vm else {
+                    write_rpc_frame(
+                        &mut send,
+                        &ComputeRpcResponse::Error {
+                            code: "compute_disabled".into(),
+                            message: "Firecracker compute not enabled on peer".into(),
+                        },
+                    )
+                    .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                };
+                let Some(existing) = vm_mgr.get_instance(&vm_id) else {
+                    write_rpc_frame(
+                        &mut send,
+                        &ComputeRpcResponse::Error {
+                            code: "not_found".into(),
+                            message: format!("VM '{}' not found", vm_id),
+                        },
+                    )
+                    .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                };
+                if existing.tenant_id != tenant_id {
+                    write_rpc_frame(
+                        &mut send,
+                        &ComputeRpcResponse::Error {
+                            code: "unauthorized".into(),
+                            message: "Tenant does not own VM instance".into(),
+                        },
+                    )
+                    .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                }
+                match vm_mgr.stop_vm(&vm_id).await {
+                    Ok(rec) => {
+                        if let Some(ref lid) = rec.lease_id {
+                            let _ = self.admission.release_lease(lid).await;
+                        }
+                        write_rpc_frame(
+                            &mut send,
+                            &ComputeRpcResponse::VmInstance {
+                                instance: VmPublicInstanceView::from(&rec),
+                                lease: None,
+                            },
+                        )
+                        .await?;
+                    }
+                    Err(e) => {
+                        write_rpc_frame(
+                            &mut send,
+                            &ComputeRpcResponse::Error {
+                                code: "vm_stop_failed".into(),
+                                message: e.to_string(),
+                            },
+                        )
+                        .await?;
+                    }
+                }
             }
         }
         let _ = send.finish();
@@ -745,9 +1217,14 @@ impl ProtocolHandler for ComputeProtocolHandler {
         loop {
             match connection.accept_bi().await {
                 Ok((send, recv)) => {
+                    let Ok(permit) = self.stream_semaphore.clone().try_acquire_owned() else {
+                        warn!(%peer, "Dropped QUIC stream: max concurrent compute streams reached");
+                        continue;
+                    };
                     let handler = self.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = handler.handle_stream(send, recv).await {
+                        let _permit = permit;
+                        if let Err(e) = handler.handle_stream(peer, send, recv).await {
                             warn!(error = %e, "Compute QUIC stream failed");
                         }
                     });

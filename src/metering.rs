@@ -128,32 +128,123 @@ impl MeteringLedger {
         vk.verify(&payload, &sig)
             .map_err(|e| DbError::SignatureError(format!("Usage receipt signature invalid: {}", e)))
     }
+}
 
-    /// Persist a usage record idempotently keyed by `request_id` (prevents duplicate billing on retries).
+const USAGE_DIGEST_TREE: &str = "usage_request_digests";
+
+impl MeteringLedger {
+    fn composite_key(tenant_id: &str, request_id: &str) -> String {
+        format!("{}::{}", tenant_id, request_id)
+    }
+
+    /// Persist a usage record idempotently scoped to `(tenant_id, request_id)` using atomic CAS.
     pub fn record_idempotent(
         &self,
+        record: UsageRecord,
+        signing_key: &SigningKey,
+    ) -> Result<UsageRecord, DbError> {
+        self.record_idempotent_with_digest(record, None, signing_key)
+    }
+
+    /// Persist a usage record idempotently, rejecting reuse of `(tenant_id, request_id)` with a different payload digest.
+    pub fn record_idempotent_with_digest(
+        &self,
         mut record: UsageRecord,
+        payload_digest: Option<&str>,
         signing_key: &SigningKey,
     ) -> Result<UsageRecord, DbError> {
         let tree = self.db.open_tree(USAGE_TREE)?;
-        if let Some(existing) = tree.get(record.request_id.as_bytes())? {
+        let digest_tree = self.db.open_tree(USAGE_DIGEST_TREE)?;
+        let key = Self::composite_key(&record.tenant_id, &record.request_id);
+
+        if let Some(existing) = tree.get(key.as_bytes())? {
+            if let Some(new_d) = payload_digest {
+                if let Some(prev_d) = digest_tree.get(key.as_bytes())? {
+                    if prev_d.as_ref() != new_d.as_bytes() {
+                        return Err(DbError::InvalidData(
+                            "Idempotency request_id reused with different payload".into(),
+                        ));
+                    }
+                }
+            }
             let parsed: UsageRecord = serde_json::from_slice(&existing)?;
             return Ok(parsed);
         }
+
         if record.currency.is_empty() {
             record.currency = self.currency.clone();
         }
         Self::sign_record(&mut record, signing_key)?;
-        tree.insert(record.request_id.as_bytes(), serde_json::to_vec(&record)?)?;
-        Ok(record)
+        let serialized = serde_json::to_vec(&record)?;
+
+        match tree.compare_and_swap(key.as_bytes(), None as Option<&[u8]>, Some(serialized))? {
+            Ok(()) => {
+                if let Some(d) = payload_digest {
+                    let _ = digest_tree.insert(key.as_bytes(), d.as_bytes());
+                }
+                Ok(record)
+            }
+            Err(cas_err) => {
+                if let Some(existing) = cas_err.current {
+                    if let Some(new_d) = payload_digest {
+                        if let Some(prev_d) = digest_tree.get(key.as_bytes())? {
+                            if prev_d.as_ref() != new_d.as_bytes() {
+                                return Err(DbError::InvalidData(
+                                    "Idempotency request_id reused with different payload".into(),
+                                ));
+                            }
+                        }
+                    }
+                    let parsed: UsageRecord = serde_json::from_slice(&existing)?;
+                    return Ok(parsed);
+                }
+                Err(DbError::InternalError("Unexpected CAS empty state".into()))
+            }
+        }
+    }
+
+    /// Look up an existing receipt for a `(tenant_id, request_id)` pair without executing work.
+    pub fn get_idempotent(
+        &self,
+        tenant_id: &str,
+        request_id: &str,
+        expected_digest: Option<&str>,
+    ) -> Result<Option<UsageRecord>, DbError> {
+        let tree = self.db.open_tree(USAGE_TREE)?;
+        let digest_tree = self.db.open_tree(USAGE_DIGEST_TREE)?;
+        let key = Self::composite_key(tenant_id, request_id);
+        match tree.get(key.as_bytes())? {
+            Some(bytes) => {
+                if let Some(d) = expected_digest {
+                    if let Some(prev_d) = digest_tree.get(key.as_bytes())? {
+                        if prev_d.as_ref() != d.as_bytes() {
+                            return Err(DbError::InvalidData(
+                                "Idempotency request_id reused with different payload".into(),
+                            ));
+                        }
+                    }
+                }
+                Ok(Some(serde_json::from_slice(&bytes)?))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn get_by_request_id(&self, request_id: &str) -> Result<Option<UsageRecord>, DbError> {
         let tree = self.db.open_tree(USAGE_TREE)?;
-        match tree.get(request_id.as_bytes())? {
-            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            None => Ok(None),
+        if let Some(bytes) = tree.get(request_id.as_bytes())? {
+            return Ok(Some(serde_json::from_slice(&bytes)?));
         }
+        let suffix = format!("::{}", request_id);
+        for item in tree.iter() {
+            let (k, v) = item?;
+            if let Ok(ks) = std::str::from_utf8(&k) {
+                if ks.ends_with(&suffix) {
+                    return Ok(Some(serde_json::from_slice(&v)?));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn summarize(&self, tenant_filter: Option<&str>) -> Result<(UsageAggregateSummary, Vec<UsageRecord>), DbError> {

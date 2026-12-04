@@ -220,7 +220,12 @@ async fn main() -> Result<()> {
             // iroh 0.98: SecretKey::generate() no longer takes an RNG argument.
             let key = iroh::SecretKey::generate();
             tokio::fs::write(&key_path, key.to_bytes()).await?;
-            tracing::info!("Generated new Iroh secret key");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+            }
+            tracing::info!("Generated new Iroh secret key (mode 0600 on Unix)");
             key
         }
     };
@@ -316,11 +321,28 @@ async fn main() -> Result<()> {
     let hw_profile = hardware::HardwareProfile::discover(&data_dir);
     let runtime_sled_path = data_dir.join("runtime_state_sled");
     let runtime_sled = sled::open(&runtime_sled_path)?;
-    let model_registry = std::sync::Arc::new(model_registry::ModelRegistry::open(
+    let strict_prod = matches!(
+        std::env::var("CYBERFLY_ENV").as_deref(),
+        Ok("production") | Ok("prod")
+    ) || matches!(std::env::var("CYBERFLY_STRICT_SECURITY").as_deref(), Ok("1") | Ok("true"));
+    if strict_prod {
+        config
+            .security
+            .validate_production()
+            .map_err(|e| anyhow::anyhow!("Strict production security check failed: {}", e))?;
+    } else if !config.security.require_auth {
+        tracing::warn!(
+            api_host = %config.api_host,
+            "SECURITY WARNING: starting with security.require_auth=false; set [security].require_auth=true before public deployment"
+        );
+    }
+
+    let model_registry = std::sync::Arc::new(model_registry::ModelRegistry::open_with_policy(
         runtime_sled.clone(),
         data_dir.join("models"),
         config.resources.max_disk_bytes,
         config.inference.trusted_publishers.clone(),
+        config.security.require_signed_models || !config.inference.trusted_publishers.is_empty(),
     )?);
     let runtime_manager = std::sync::Arc::new(inference_runtime::InferenceRuntimeManager::new());
     let loaded_backends = inference_runtime::bootstrap_installed_backends(
@@ -345,20 +367,49 @@ async fn main() -> Result<()> {
             config.resources.max_concurrent_vms as u32,
         ),
     );
-    let dist_scheduler = std::sync::Arc::new(distributed_scheduler::DistributedScheduler::new());
+    let dist_scheduler = std::sync::Arc::new(
+        distributed_scheduler::DistributedScheduler::with_state_db(runtime_sled.clone()),
+    );
 
-    let compute_vm = std::sync::Arc::new(compute::ComputeVmManager::new(
-        &config.compute.runtime_dir,
-        &config.compute.firecracker_bin,
-        &config.compute.jailer_bin,
-        config.compute.use_jailer,
-        config.compute.max_vms,
-        config.compute.max_vcpu_per_vm,
-        config.compute.max_ram_mb_per_vm,
-    )?);
+    let compute_vm = std::sync::Arc::new(
+        compute::ComputeVmManager::new(
+            &config.compute.runtime_dir,
+            &config.compute.firecracker_bin,
+            &config.compute.jailer_bin,
+            config.compute.use_jailer,
+            config.compute.max_vms,
+            config.compute.max_vcpu_per_vm,
+            config.compute.max_ram_mb_per_vm,
+        )?
+        .with_max_lease_secs(config.compute.max_lease_secs),
+    );
+    for img_cfg in &config.compute.approved_images {
+        let kind = match img_cfg.kind.to_ascii_lowercase().as_str() {
+            "kernel" => compute::VmImageKind::Kernel,
+            "rootfs" => compute::VmImageKind::Rootfs,
+            other => {
+                tracing::warn!(image_id = %img_cfg.id, kind = %other, "Skipping VM image with unknown kind");
+                continue;
+            }
+        };
+        let img = compute::ApprovedVmImage {
+            image_id: img_cfg.id.clone(),
+            kind,
+            sha256_hex: img_cfg.sha256.clone(),
+            size_bytes: 0,
+            local_path: std::path::PathBuf::from(&img_cfg.path),
+        };
+        if let Err(e) = compute_vm.register_approved_image(img) {
+            tracing::warn!(image_id = %img_cfg.id, error = %e, "Failed registering approved VM image");
+        }
+    }
     let metering_ledger = std::sync::Arc::new(metering::MeteringLedger::open(
         runtime_sled,
         &config.metering.currency_unit,
+    ));
+
+    let signing_key_early = std::sync::Arc::new(ed25519_dalek::SigningKey::from_bytes(
+        &secret_key_clone.to_bytes(),
     ));
 
     let advertised_models = model_registry
@@ -411,6 +462,16 @@ async fn main() -> Result<()> {
         runtime_manager.clone(),
         admission_controller.clone(),
         local_compute_ad.clone(),
+    )
+    .with_security(
+        if config.compute.enabled {
+            Some(compute_vm.clone())
+        } else {
+            None
+        },
+        Some(signing_key_early),
+        config.security.require_signed_p2p,
+        config.security.p2p_allowed_peers.clone(),
     );
 
     // Build protocol router with blobs, gossip, AND `/cyberfly/compute/1` protocols
@@ -853,22 +914,24 @@ async fn main() -> Result<()> {
     tracing::info!("🔧 Creating GraphQL server...");
     let graphql_server = match tokio::time::timeout(
         tokio::time::Duration::from_secs(30),
-        graphql::create_server(
+        graphql::create_server_with_security(
             storage.clone(),
             ipfs,
             Some(sync_manager),
-            Some(endpoint_for_graphql), // Pass endpoint instead of wrapped network
-            Some(discovered_peers_map), // Pass discovered peers map
-            None,   // IrohNetwork not needed - GraphQL uses Endpoint directly
-            Some(peer_registry.clone()), // Pass PeerRegistry for mesh summary
-            Some(network_resilience.clone()), // Pass NetworkResilience for circuit breaker, reputation, bandwidth
-            relay_url_with_public_ip, // Pass relay URL with public IP
+            Some(endpoint_for_graphql),
+            Some(discovered_peers_map),
+            None,
+            Some(peer_registry.clone()),
+            Some(network_resilience.clone()),
+            relay_url_with_public_ip,
             mqtt_tx,
             mqtt_to_gossip_tx,
             mqtt_store,
             Some(message_broadcast_tx.clone()),
             Some(sync_out_tx.clone()),
             Some(inference_scheduler),
+            &config.security.cors_allowed_origins,
+            config.inference.max_input_bytes,
         )
     ).await {
         Ok(Ok(server)) => {
@@ -991,6 +1054,11 @@ async fn main() -> Result<()> {
         api_keys: config.security.api_keys.clone(),
         require_auth: config.security.require_auth,
         allow_remote_routing: true,
+        compute_enabled: config.compute.enabled,
+        max_input_bytes: config.inference.max_input_bytes,
+        max_tts_chars: config.inference.tts.max_input_chars,
+        request_owners: std::sync::Arc::new(dashmap::DashMap::new()),
+        remote_vm_hosts: std::sync::Arc::new(dashmap::DashMap::new()),
     };
 
     // Background reaper enforcing execution lease and MicroVM expirations cleanly

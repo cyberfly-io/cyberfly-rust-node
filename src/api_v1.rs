@@ -16,7 +16,7 @@
 //! - `GET  /v1/compute/instances/{id}`
 //! - `DELETE /v1/compute/instances/{id}`
 
-use crate::compute::{ComputeVmManager, VmLaunchRequest};
+use crate::compute::{ApprovedVmLaunchRequest, ComputeVmManager, VmPublicInstanceView, VmStatus};
 use crate::distributed_scheduler::{
     call_remote_compute_stream, call_remote_compute_unary, ComputeRpcRequest, ComputeRpcResponse,
     DistributedScheduler, LeaseAdmissionController, SchedulingRequirements,
@@ -30,10 +30,10 @@ use crate::inference_runtime::{
 };
 use crate::metering::{MeteredServiceKind, MeteringLedger, UsageRecord};
 use crate::model_registry::ModelRegistry;
-use crate::security::{authenticate_request, AuthIdentity, AuditLogger, TenantRateLimiter};
+use crate::security::{authenticate_request, redact_secrets, AuthIdentity, AuditLogger, TenantRateLimiter};
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -43,9 +43,11 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use dashmap::DashMap;
 use ed25519_dalek::SigningKey;
 use futures::{stream::Stream, StreamExt};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -70,6 +72,11 @@ pub struct ApiV1State {
     pub api_keys: Vec<String>,
     pub require_auth: bool,
     pub allow_remote_routing: bool,
+    pub compute_enabled: bool,
+    pub max_input_bytes: usize,
+    pub max_tts_chars: usize,
+    pub request_owners: Arc<DashMap<String, String>>,
+    pub remote_vm_hosts: Arc<DashMap<String, (String, Option<String>)>>,
 }
 
 fn now_ms() -> u64 {
@@ -127,11 +134,15 @@ fn map_db_error(err: DbError) -> (StatusCode, Json<ApiErrorEnvelope>) {
             "internal_error",
         ),
     };
+    let safe_msg = match &err {
+        DbError::InternalError(_) | DbError::StorageError(_) => "Internal server error".to_string(),
+        _ => redact_secrets(&err.to_string()),
+    };
     (
         status,
         Json(ApiErrorEnvelope {
             error: ApiErrorBody {
-                message: err.to_string(),
+                message: safe_msg,
                 err_type: err_type.to_string(),
                 code: code.to_string(),
             },
@@ -234,6 +245,7 @@ async fn execute_local_or_remote(
                             model_id: model_id.to_string(),
                             input: input.clone(),
                             stream: false,
+                            lease: None,
                         },
                     )
                     .await
@@ -303,6 +315,7 @@ async fn execute_local_or_remote_stream(
                             model_id: model_id.to_string(),
                             input: input.clone(),
                             stream: true,
+                            lease: None,
                         },
                     )
                     .await
@@ -359,8 +372,9 @@ impl<S: Stream + Unpin> Stream for CancelingStream<S> {
     }
 }
 
-/// Mount all `/v1/*` routes cleanly onto an Axum `Router`.
+/// Mount all `/v1/*` routes cleanly onto an Axum `Router` with request body limits.
 pub fn v1_router(state: ApiV1State) -> Router {
+    let body_cap = state.max_input_bytes.clamp(1024 * 1024, 64 * 1024 * 1024);
     Router::new()
         .route("/v1/models", get(list_models_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
@@ -380,6 +394,7 @@ pub fn v1_router(state: ApiV1State) -> Router {
             "/v1/compute/instances/{id}",
             get(get_vm_instance_handler).delete(stop_vm_instance_handler),
         )
+        .layer(DefaultBodyLimit::max(body_cap))
         .with_state(state)
 }
 
@@ -610,13 +625,28 @@ async fn chat_completions_handler(
             "messages cannot be empty".into(),
         )));
     }
-    let req_id = headers
+    if req.messages.len() > 256 {
+        return Err(map_db_error(DbError::InvalidData(
+            "Too many chat messages (max 256)".into(),
+        )));
+    }
+    if let Some(mt) = req.max_tokens {
+        if mt == 0 || mt > 8192 {
+            return Err(map_db_error(DbError::InvalidData(
+                "max_tokens must be between 1 and 8192".into(),
+            )));
+        }
+    }
+    let explicit_req_id = headers
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
-        .map(String::from)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let req_id = explicit_req_id
+        .clone()
         .unwrap_or_else(|| format!("chatcmpl-{}", uuid::Uuid::new_v4()));
 
-    let est_tokens = req.max_tokens.unwrap_or(256) as u64 + 64;
+    let est_tokens = req.max_tokens.unwrap_or(256).min(8192) as u64 + 64;
     let identity = authenticate_and_limit(
         &state,
         &headers,
@@ -624,6 +654,44 @@ async fn chat_completions_handler(
         "chat_completions",
         &req.model,
     )?;
+
+    let req_digest = hex::encode(Sha256::digest(
+        serde_json::to_vec(&serde_json::json!({
+            "model": &req.model,
+            "prompt_msgs": req.messages.len(),
+            "first": req.messages.first().map(|m| &m.content),
+            "last": req.messages.last().map(|m| &m.content),
+            "max_tokens": req.max_tokens,
+            "stream": req.stream,
+        }))
+        .unwrap_or_default(),
+    ));
+    if explicit_req_id.is_some() {
+        if let Some(existing) = state
+            .metering
+            .get_idempotent(&identity.tenant_id, &req_id, Some(&req_digest))
+            .map_err(map_db_error)?
+        {
+            return Ok(Json(serde_json::json!({
+                "id": existing.request_id,
+                "object": "chat.completion",
+                "created": existing.created_at_ms / 1000,
+                "model": existing.model_id,
+                "cached_idempotent_replay": true,
+                "usage": {
+                    "prompt_tokens": existing.prompt_tokens,
+                    "completion_tokens": existing.completion_tokens,
+                    "total_tokens": existing.total_tokens,
+                },
+                "cyberfly_receipt_signature": existing.signature_hex,
+            }))
+            .into_response());
+        }
+    }
+
+    state
+        .request_owners
+        .insert(req_id.clone(), identity.tenant_id.clone());
 
     let (messages, has_mm) = parse_chat_messages(req.messages).map_err(map_db_error)?;
     let tools: Vec<ToolDefinition> = req
@@ -802,7 +870,7 @@ async fn chat_completions_handler(
 
     let receipt = state
         .metering
-        .record_idempotent(
+        .record_idempotent_with_digest(
             UsageRecord {
                 usage_id: uuid::Uuid::new_v4().to_string(),
                 request_id: req_id.clone(),
@@ -825,9 +893,11 @@ async fn chat_completions_handler(
                 signature_hex: None,
                 signer_pubkey_hex: None,
             },
+            Some(&req_digest),
             &state.signing_key,
         )
         .map_err(map_db_error)?;
+    state.request_owners.remove(&req_id);
 
     state.audit.record(
         &identity.tenant_id,
@@ -1243,8 +1313,20 @@ async fn audio_speech_handler(
             "TTS input text cannot be empty".into(),
         )));
     }
-    let req_id = format!("tts-{}", uuid::Uuid::new_v4());
     let chars_n = req.input.chars().count() as u64;
+    if chars_n as usize > state.max_tts_chars.max(1) {
+        return Err(map_db_error(DbError::InvalidData(format!(
+            "TTS input {} characters exceeds limit {}",
+            chars_n,
+            state.max_tts_chars.max(1)
+        ))));
+    }
+    let req_id = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("tts-{}", uuid::Uuid::new_v4()));
     let identity = authenticate_and_limit(&state, &headers, (chars_n / 4).max(1), "tts", &req.model)?;
 
     let format = match req.response_format.to_ascii_lowercase().as_str() {
@@ -1354,7 +1436,8 @@ async fn audio_speech_handler(
     if let Ok(v) = HeaderValue::from_str(&req_id) {
         hdrs.insert("x-cyberfly-request-id", v);
     }
-    let ascii_norm = percent_encode_non_ascii_header(&normalized_text);
+    let bounded_norm: String = normalized_text.chars().take(1024).collect();
+    let ascii_norm = percent_encode_non_ascii_header(&bounded_norm);
     if let Ok(v) = HeaderValue::from_str(&ascii_norm) {
         hdrs.insert("x-cyberfly-normalized-text", v);
     }
@@ -1386,7 +1469,14 @@ async fn cancel_request_handler(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorEnvelope>)> {
-    let _id = authenticate_and_limit(&state, &headers, 1, "cancel_request", &id)?;
+    let identity = authenticate_and_limit(&state, &headers, 1, "cancel_request", &id)?;
+    if let Some(owner) = state.request_owners.get(&id) {
+        if !identity.is_admin && identity.auth_method != "open" && owner.value() != &identity.tenant_id {
+            return Err(map_db_error(DbError::AuthError(
+                "Tenant does not own active request".into(),
+            )));
+        }
+    }
     let cancelled = state.runtime.cancel(&id).await;
     Ok(Json(serde_json::json!({
         "request_id": id,
@@ -1439,14 +1529,24 @@ async fn usage_handler(
     Query(q): Query<UsageQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorEnvelope>)> {
     let identity = authenticate_and_limit(&state, &headers, 1, "usage", "/v1/usage")?;
-    let filter = q.tenant_id.as_deref().or_else(|| {
-        if identity.auth_method == "open" {
-            None
-        } else {
-            Some(identity.tenant_id.as_str())
+    if !identity.is_admin && identity.auth_method != "open" {
+        if let Some(ref requested_tenant) = q.tenant_id {
+            if requested_tenant != &identity.tenant_id {
+                return Err(map_db_error(DbError::AuthError(
+                    "Cross-tenant usage inspection denied".into(),
+                )));
+            }
         }
-    });
-    let (summary, records) = state.metering.summarize(filter).map_err(map_db_error)?;
+    }
+    let filter_owned: Option<String> = if identity.is_admin || identity.auth_method == "open" {
+        q.tenant_id
+    } else {
+        Some(identity.tenant_id)
+    };
+    let (summary, records) = state
+        .metering
+        .summarize(filter_owned.as_deref())
+        .map_err(map_db_error)?;
     Ok(Json(serde_json::json!({
         "summary": summary,
         "records": records,
@@ -1454,7 +1554,7 @@ async fn usage_handler(
 }
 
 // -----------------------------------------------------------------------------
-// /v1/compute/instances (Firecracker + KVM MicroVMs)
+// /v1/compute/instances (Firecracker + KVM MicroVMs — Approved Catalog Only)
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -1465,14 +1565,20 @@ struct LaunchVmHttpRequest {
     disk_quota_mib: u32,
     #[serde(default = "default_lease_secs")]
     lease_duration_secs: u64,
-    kernel_path: String,
+    #[serde(default)]
+    kernel_id: Option<String>,
+    #[serde(default)]
+    rootfs_id: Option<String>,
     #[serde(default)]
     kernel_sha256: Option<String>,
-    rootfs_path: String,
     #[serde(default)]
     rootfs_sha256: Option<String>,
-    #[serde(default = "default_boot_args")]
-    boot_args: String,
+    #[serde(default)]
+    kernel_path: Option<String>,
+    #[serde(default)]
+    rootfs_path: Option<String>,
+    #[serde(default)]
+    boot_args: Option<String>,
     #[serde(default)]
     allow_outbound_network: bool,
     #[serde(default)]
@@ -1485,9 +1591,6 @@ fn default_disk_quota() -> u32 {
 fn default_lease_secs() -> u64 {
     300
 }
-fn default_boot_args() -> String {
-    "console=ttyS0 reboot=k panic=1 pci=off".to_string()
-}
 
 async fn launch_vm_instance_handler(
     State(state): State<ApiV1State>,
@@ -1495,68 +1598,154 @@ async fn launch_vm_instance_handler(
     Json(req): Json<LaunchVmHttpRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ApiErrorEnvelope>)> {
     let identity = authenticate_and_limit(&state, &headers, 50, "launch_vm", "/v1/compute/instances")?;
-    let ram_bytes = (req.mem_size_mib as u64) * 1024 * 1024;
-    let lease = state
-        .admission
-        .try_acquire_lease(
-            &state.signing_key,
-            format!("vm-{}", uuid::Uuid::new_v4()),
-            identity.tenant_id.clone(),
-            None,
-            ram_bytes,
-            1,
-            true,
-            req.lease_duration_secs.saturating_mul(1000),
-            now_ms(),
-        )
-        .await
-        .map_err(map_db_error)?;
+    let _ = &req.boot_args;
+    if req.kernel_path.is_some() || req.rootfs_path.is_some() {
+        return Err(map_db_error(DbError::AuthError(
+            "Direct host paths (kernel_path/rootfs_path) are disallowed; supply approved kernel_id and rootfs_id".into(),
+        )));
+    }
+    let kernel_id = req.kernel_id.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        map_db_error(DbError::InvalidData(
+            "Approved kernel_id is required".into(),
+        ))
+    })?;
+    let rootfs_id = req.rootfs_id.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        map_db_error(DbError::InvalidData(
+            "Approved rootfs_id is required".into(),
+        ))
+    })?;
 
-    let vm_req = VmLaunchRequest {
+    let approved_req = ApprovedVmLaunchRequest {
         tenant_id: identity.tenant_id.clone(),
         vcpu_count: req.vcpu_count,
         mem_size_mib: req.mem_size_mib,
         disk_quota_mib: req.disk_quota_mib,
         lease_duration_secs: req.lease_duration_secs,
-        kernel_path: PathBuf::from(req.kernel_path),
+        kernel_id,
+        rootfs_id,
         kernel_sha256: req.kernel_sha256,
-        rootfs_path: PathBuf::from(req.rootfs_path),
         rootfs_sha256: req.rootfs_sha256,
-        boot_args: req.boot_args,
         allow_outbound_network: req.allow_outbound_network,
         env: req.env,
     };
 
-    match state.compute_vm.launch_vm(vm_req).await {
-        Ok(instance) => {
-            crate::metrics::COMPUTE_VMS_ACTIVE.set(state.compute_vm.list_instances().len() as i64);
-            state.audit.record(
-                &identity.tenant_id,
-                "launch_vm",
-                &instance.vm_id,
-                "ok",
-                "vm launched",
-            );
-            Ok((
-                StatusCode::CREATED,
-                Json(serde_json::json!({
-                    "instance": instance,
-                    "lease": lease,
-                })),
-            ))
-        }
-        Err(e) => {
-            let _ = state.admission.release_lease(&lease.lease_id).await;
-            state.audit.record(
-                &identity.tenant_id,
-                "launch_vm",
-                "/v1/compute/instances",
-                "failed",
-                &e.to_string(),
-            );
-            Err(map_db_error(e))
+    if state.compute_enabled {
+        let ram_bytes = (approved_req.mem_size_mib as u64) * 1024 * 1024;
+        let lease_req_id = format!("vm-{}", uuid::Uuid::new_v4());
+        let lease = state
+            .admission
+            .try_acquire_lease(
+                &state.signing_key,
+                lease_req_id,
+                identity.tenant_id.clone(),
+                None,
+                ram_bytes,
+                1,
+                true,
+                approved_req.lease_duration_secs.saturating_mul(1000),
+                now_ms(),
+            )
+            .await
+            .map_err(map_db_error)?;
+
+        match state
+            .compute_vm
+            .launch_vm_approved(
+                approved_req.clone(),
+                Some(lease.lease_id.clone()),
+                Some(state.local_node_id.clone()),
+            )
+            .await
+        {
+            Ok(instance) => {
+                crate::metrics::COMPUTE_VMS_ACTIVE.set(state.compute_vm.list_instances().len() as i64);
+                state.audit.record(
+                    &identity.tenant_id,
+                    "launch_vm",
+                    &instance.vm_id,
+                    "ok",
+                    "local vm launched",
+                );
+                return Ok((
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({
+                        "instance": VmPublicInstanceView::from(&instance),
+                        "lease": lease,
+                    })),
+                ));
+            }
+            Err(local_err) => {
+                let _ = state.admission.release_lease(&lease.lease_id).await;
+                if !state.allow_remote_routing {
+                    state.audit.record(
+                        &identity.tenant_id,
+                        "launch_vm",
+                        "/v1/compute/instances",
+                        "failed",
+                        &local_err.to_string(),
+                    );
+                    return Err(map_db_error(local_err));
+                }
+            }
         }
     }
+
+    if state.allow_remote_routing {
+        if let Some(ref endpoint) = state.endpoint {
+            let candidates = state.scheduler.rank_candidates(
+                &SchedulingRequirements {
+                    require_kvm: true,
+                    min_ram_bytes: (approved_req.mem_size_mib as u64) * 1024 * 1024,
+                    ..Default::default()
+                },
+                now_ms(),
+            );
+            for cand in candidates {
+                if cand.node_id == state.local_node_id {
+                    continue;
+                }
+                if let Ok(peer_id) = cand.node_id.parse::<iroh::EndpointId>() {
+                    match call_remote_compute_unary(
+                        endpoint,
+                        peer_id,
+                        &ComputeRpcRequest::ProvisionVm {
+                            request_id: format!("vm-{}", uuid::Uuid::new_v4()),
+                            request: approved_req.clone(),
+                            lease: None,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(ComputeRpcResponse::VmInstance { instance, lease }) => {
+                            let lid = lease.as_ref().map(|l| l.lease_id.clone());
+                            state
+                                .remote_vm_hosts
+                                .insert(instance.vm_id.clone(), (cand.node_id.clone(), lid));
+                            state.audit.record(
+                                &identity.tenant_id,
+                                "launch_vm_remote",
+                                &instance.vm_id,
+                                "ok",
+                                &format!("peer={}", cand.node_id),
+                            );
+                            return Ok((
+                                StatusCode::CREATED,
+                                Json(serde_json::json!({
+                                    "instance": instance,
+                                    "lease": lease,
+                                })),
+                            ));
+                        }
+                        _ => continue,
+                    }
+                }
+            }
+        }
+    }
+
+    Err(map_db_error(DbError::ConfigError(
+        "Firecracker KVM compute is disabled or unavailable locally and on P2P peers".into(),
+    )))
 }
 
 async fn list_vm_instances_handler(
@@ -1565,13 +1754,11 @@ async fn list_vm_instances_handler(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorEnvelope>)> {
     let identity = authenticate_and_limit(&state, &headers, 1, "list_vms", "/v1/compute/instances")?;
     let all = state.compute_vm.list_instances();
-    let visible: Vec<_> = if identity.auth_method == "open" {
-        all
-    } else {
-        all.into_iter()
-            .filter(|v| v.tenant_id == identity.tenant_id)
-            .collect()
-    };
+    let visible: Vec<VmPublicInstanceView> = all
+        .iter()
+        .filter(|v| identity.is_admin || identity.auth_method == "open" || v.tenant_id == identity.tenant_id)
+        .map(VmPublicInstanceView::from)
+        .collect();
     Ok(Json(serde_json::json!({
         "count": visible.len(),
         "instances": visible,
@@ -1584,16 +1771,42 @@ async fn get_vm_instance_handler(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorEnvelope>)> {
     let identity = authenticate_and_limit(&state, &headers, 1, "get_vm", &id)?;
-    let rec = state
-        .compute_vm
-        .get_instance(&id)
-        .ok_or_else(|| map_db_error(DbError::NotFound(format!("VM '{}' not found", id))))?;
-    if identity.auth_method != "open" && rec.tenant_id != identity.tenant_id {
-        return Err(map_db_error(DbError::AuthError(
-            "Tenant does not own VM instance".into(),
-        )));
+    if let Some(rec) = state.compute_vm.get_instance(&id) {
+        if !identity.is_admin && identity.auth_method != "open" && rec.tenant_id != identity.tenant_id {
+            return Err(map_db_error(DbError::AuthError(
+                "Tenant does not own VM instance".into(),
+            )));
+        }
+        return Ok(Json(serde_json::json!({
+            "instance": VmPublicInstanceView::from(&rec)
+        })));
     }
-    Ok(Json(serde_json::json!({ "instance": rec })))
+
+    if let Some(remote) = state.remote_vm_hosts.get(&id) {
+        if let Some(ref endpoint) = state.endpoint {
+            if let Ok(peer_id) = remote.value().0.parse::<iroh::EndpointId>() {
+                if let Ok(ComputeRpcResponse::VmStatus {
+                    instance: Some(view),
+                }) = call_remote_compute_unary(
+                    endpoint,
+                    peer_id,
+                    &ComputeRpcRequest::GetVmStatus {
+                        vm_id: id.clone(),
+                        tenant_id: identity.tenant_id.clone(),
+                    },
+                )
+                .await
+                {
+                    return Ok(Json(serde_json::json!({ "instance": view })));
+                }
+            }
+        }
+    }
+
+    Err(map_db_error(DbError::NotFound(format!(
+        "VM '{}' not found",
+        id
+    ))))
 }
 
 async fn stop_vm_instance_handler(
@@ -1602,17 +1815,98 @@ async fn stop_vm_instance_handler(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorEnvelope>)> {
     let identity = authenticate_and_limit(&state, &headers, 1, "stop_vm", &id)?;
-    let existing = state
-        .compute_vm
-        .get_instance(&id)
-        .ok_or_else(|| map_db_error(DbError::NotFound(format!("VM '{}' not found", id))))?;
-    if identity.auth_method != "open" && existing.tenant_id != identity.tenant_id {
-        return Err(map_db_error(DbError::AuthError(
-            "Tenant does not own VM instance".into(),
-        )));
+    if let Some(existing) = state.compute_vm.get_instance(&id) {
+        if !identity.is_admin
+            && identity.auth_method != "open"
+            && existing.tenant_id != identity.tenant_id
+        {
+            return Err(map_db_error(DbError::AuthError(
+                "Tenant does not own VM instance".into(),
+            )));
+        }
+        let stopped = state.compute_vm.stop_vm(&id).await.map_err(map_db_error)?;
+        if let Some(ref lid) = stopped.lease_id {
+            let _ = state.admission.release_lease(lid).await;
+        }
+        crate::metrics::COMPUTE_VMS_ACTIVE.set(state.compute_vm.list_instances().len() as i64);
+
+        let elapsed_secs = now_ms()
+            .saturating_sub(stopped.created_at_ms)
+            .max(1000) as f64
+            / 1000.0;
+        let vcpu_secs = elapsed_secs * (stopped.vcpu_count as f64);
+        let _ = state.metering.record_idempotent(
+            UsageRecord {
+                usage_id: uuid::Uuid::new_v4().to_string(),
+                request_id: format!("vm-stop-{}", stopped.vm_id),
+                lease_id: stopped.lease_id.clone(),
+                tenant_id: stopped.tenant_id.clone(),
+                worker_node_id: stopped
+                    .host_node_id
+                    .clone()
+                    .unwrap_or_else(|| state.local_node_id.clone()),
+                model_id: None,
+                service_kind: MeteredServiceKind::ComputeVm,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                ocr_pages: 0,
+                tts_chars: 0,
+                audio_duration_ms: 0,
+                vm_vcpu_secs: vcpu_secs,
+                compute_latency_ms: (elapsed_secs * 1000.0) as u64,
+                cost_units: (vcpu_secs / 3600.0) * 10.0,
+                currency: "CFLY".into(),
+                created_at_ms: now_ms(),
+                signature_hex: None,
+                signer_pubkey_hex: None,
+            },
+            &state.signing_key,
+        );
+
+        state
+            .audit
+            .record(&identity.tenant_id, "stop_vm", &id, "ok", "vm stopped");
+        return Ok(Json(serde_json::json!({
+            "instance": VmPublicInstanceView::from(&stopped)
+        })));
     }
-    let stopped = state.compute_vm.stop_vm(&id).await.map_err(map_db_error)?;
-    crate::metrics::COMPUTE_VMS_ACTIVE.set(state.compute_vm.list_instances().len() as i64);
-    state.audit.record(&identity.tenant_id, "stop_vm", &id, "ok", "vm stopped");
-    Ok(Json(serde_json::json!({ "instance": stopped })))
+
+    if let Some(remote) = state.remote_vm_hosts.get(&id).map(|e| e.value().clone()) {
+        if let Some(ref endpoint) = state.endpoint {
+            if let Ok(peer_id) = remote.0.parse::<iroh::EndpointId>() {
+                match call_remote_compute_unary(
+                    endpoint,
+                    peer_id,
+                    &ComputeRpcRequest::StopVm {
+                        vm_id: id.clone(),
+                        tenant_id: identity.tenant_id.clone(),
+                    },
+                )
+                .await
+                {
+                    Ok(ComputeRpcResponse::VmInstance { instance, .. }) => {
+                        state.remote_vm_hosts.remove(&id);
+                        state.audit.record(
+                            &identity.tenant_id,
+                            "stop_vm_remote",
+                            &id,
+                            "ok",
+                            &format!("peer={}", remote.0),
+                        );
+                        return Ok(Json(serde_json::json!({ "instance": instance })));
+                    }
+                    Ok(ComputeRpcResponse::Error { code, message }) if code == "unauthorized" => {
+                        return Err(map_db_error(DbError::AuthError(message)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Err(map_db_error(DbError::NotFound(format!(
+        "VM '{}' not found",
+        id
+    ))))
 }

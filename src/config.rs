@@ -241,6 +241,14 @@ impl Default for InferenceSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovedVmImageConfig {
+    pub id: String,
+    pub kind: String,
+    pub path: String,
+    pub sha256: String,
+}
+
 /// Firecracker KVM microVM settings (`[compute]` in `cyberfly.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -258,6 +266,7 @@ pub struct ComputeSettings {
     pub default_lease_secs: u64,
     pub max_lease_secs: u64,
     pub network_cidr: String,
+    pub approved_images: Vec<ApprovedVmImageConfig>,
 }
 
 impl Default for ComputeSettings {
@@ -276,6 +285,7 @@ impl Default for ComputeSettings {
             default_lease_secs: 3600,
             max_lease_secs: 86_400,
             network_cidr: "172.16.0.0/24".to_string(),
+            approved_images: Vec::new(),
         }
     }
 }
@@ -289,6 +299,10 @@ pub struct SecuritySettings {
     pub rate_limit_rpm: u32,
     pub max_tokens_per_minute: u64,
     pub audit_log_enabled: bool,
+    pub cors_allowed_origins: Vec<String>,
+    pub p2p_allowed_peers: Vec<String>,
+    pub require_signed_p2p: bool,
+    pub require_signed_models: bool,
 }
 
 impl Default for SecuritySettings {
@@ -299,7 +313,30 @@ impl Default for SecuritySettings {
             rate_limit_rpm: 120,
             max_tokens_per_minute: 250_000,
             audit_log_enabled: true,
+            cors_allowed_origins: Vec::new(),
+            p2p_allowed_peers: Vec::new(),
+            require_signed_p2p: true,
+            require_signed_models: false,
         }
+    }
+}
+
+impl SecuritySettings {
+    /// Validate fail-closed security invariants for production deployments.
+    pub fn validate_production(&self) -> Result<(), String> {
+        if !self.require_auth {
+            return Err("security.require_auth must be true in production".into());
+        }
+        if self.api_keys.is_empty() {
+            return Err("security.api_keys must define at least one credential in production".into());
+        }
+        if !self.require_signed_p2p {
+            return Err("security.require_signed_p2p must be true in production".into());
+        }
+        if self.cors_allowed_origins.iter().any(|o| o.trim() == "*") {
+            return Err("security.cors_allowed_origins must not contain '*' in production".into());
+        }
+        Ok(())
     }
 }
 

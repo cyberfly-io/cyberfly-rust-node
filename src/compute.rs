@@ -11,9 +11,12 @@ use crate::model_registry::verify_file_integrity;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
+
+const DEFAULT_SAFE_BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +27,50 @@ pub enum VmStatus {
     Stopped,
     Expired,
     Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmImageKind {
+    Kernel,
+    Rootfs,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovedVmImage {
+    pub image_id: String,
+    pub kind: VmImageKind,
+    pub sha256_hex: String,
+    pub size_bytes: u64,
+    pub local_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovedVmLaunchRequest {
+    pub tenant_id: String,
+    pub vcpu_count: u8,
+    pub mem_size_mib: u32,
+    #[serde(default = "default_disk_quota_mib")]
+    pub disk_quota_mib: u32,
+    #[serde(default = "default_lease_secs_val")]
+    pub lease_duration_secs: u64,
+    pub kernel_id: String,
+    pub rootfs_id: String,
+    #[serde(default)]
+    pub kernel_sha256: Option<String>,
+    #[serde(default)]
+    pub rootfs_sha256: Option<String>,
+    #[serde(default)]
+    pub allow_outbound_network: bool,
+    #[serde(default)]
+    pub env: HashMapString,
+}
+
+fn default_disk_quota_mib() -> u32 {
+    512
+}
+fn default_lease_secs_val() -> u64 {
+    300
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,7 +94,9 @@ type HashMapString = std::collections::HashMap<String, String>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FirecrackerMachineSpec {
     pub vm_id: String,
+    pub slot_idx: u32,
     pub workspace_dir: PathBuf,
+    pub chroot_base_dir: PathBuf,
     pub api_socket_path: PathBuf,
     pub kernel_image_path: PathBuf,
     pub overlay_rootfs_path: PathBuf,
@@ -56,6 +105,7 @@ pub struct FirecrackerMachineSpec {
     pub cgroup_memory_max_bytes: u64,
     pub cgroup_cpu_max: String,
     pub pids_max: u32,
+    pub allow_outbound_network: bool,
     pub tap_iface: String,
     pub guest_cidr: String,
     pub boot_args: String,
@@ -65,6 +115,10 @@ pub struct FirecrackerMachineSpec {
 pub struct VmInstanceRecord {
     pub vm_id: String,
     pub tenant_id: String,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub host_node_id: Option<String>,
     pub status: VmStatus,
     pub vcpu_count: u8,
     pub mem_size_mib: u32,
@@ -73,6 +127,40 @@ pub struct VmInstanceRecord {
     pub api_socket: PathBuf,
     pub pid: Option<u32>,
     pub last_error: Option<String>,
+}
+
+/// Sanitized public VM view returned over HTTP & QUIC APIs (omits internal host paths/PIDs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmPublicInstanceView {
+    pub vm_id: String,
+    pub tenant_id: String,
+    #[serde(default)]
+    pub host_node_id: Option<String>,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    pub status: VmStatus,
+    pub vcpu_count: u8,
+    pub mem_size_mib: u32,
+    pub created_at_ms: u64,
+    pub lease_expires_at_ms: u64,
+    pub last_error: Option<String>,
+}
+
+impl From<&VmInstanceRecord> for VmPublicInstanceView {
+    fn from(r: &VmInstanceRecord) -> Self {
+        Self {
+            vm_id: r.vm_id.clone(),
+            tenant_id: r.tenant_id.clone(),
+            host_node_id: r.host_node_id.clone(),
+            lease_id: r.lease_id.clone(),
+            status: r.status,
+            vcpu_count: r.vcpu_count,
+            mem_size_mib: r.mem_size_mib,
+            created_at_ms: r.created_at_ms,
+            lease_expires_at_ms: r.lease_expires_at_ms,
+            last_error: r.last_error.clone(),
+        }
+    }
 }
 
 /// Manages MicroVM admission, verified workspace preparation, Firecracker/Jailer execution on Linux,
@@ -85,6 +173,9 @@ pub struct ComputeVmManager {
     max_vms: usize,
     max_vcpu_per_vm: u8,
     max_ram_mb_per_vm: u32,
+    max_lease_secs: u64,
+    slot_counter: AtomicU32,
+    approved_images: DashMap<String, ApprovedVmImage>,
     instances: DashMap<String, VmInstanceRecord>,
     #[cfg(target_os = "linux")]
     children: Mutex<std::collections::HashMap<String, tokio::process::Child>>,
@@ -112,6 +203,9 @@ impl ComputeVmManager {
             max_vms,
             max_vcpu_per_vm,
             max_ram_mb_per_vm,
+            max_lease_secs: 86_400,
+            slot_counter: AtomicU32::new(0),
+            approved_images: DashMap::new(),
             instances: DashMap::new(),
             #[cfg(target_os = "linux")]
             children: Mutex::new(std::collections::HashMap::new()),
@@ -120,6 +214,32 @@ impl ComputeVmManager {
         };
         mgr.reap_orphan_workspaces()?;
         Ok(mgr)
+    }
+
+    pub fn with_max_lease_secs(mut self, secs: u64) -> Self {
+        self.max_lease_secs = secs.max(30);
+        self
+    }
+
+    /// Register an approved content-addressed kernel or rootfs image after verifying its digest.
+    pub fn register_approved_image(&self, img: ApprovedVmImage) -> Result<(), DbError> {
+        if img.sha256_hex.len() != 64 {
+            return Err(DbError::InvalidData(
+                "Approved VM image requires 64-char hex SHA-256 digest".into(),
+            ));
+        }
+        verify_file_integrity(
+            &img.local_path,
+            img.size_bytes,
+            Some(&img.sha256_hex),
+            None,
+        )?;
+        self.approved_images.insert(img.image_id.clone(), img);
+        Ok(())
+    }
+
+    pub fn list_approved_images(&self) -> Vec<ApprovedVmImage> {
+        self.approved_images.iter().map(|e| e.value().clone()).collect()
     }
 
     /// Clean up leftover VM workspaces/sockets from abrupt node termination on startup.
@@ -138,6 +258,80 @@ impl ComputeVmManager {
             }
         }
         Ok(reaped)
+    }
+
+    /// Resolve approved image identifiers from the local catalog and validate digests before VM setup.
+    pub fn resolve_approved_launch_request(
+        &self,
+        req: &ApprovedVmLaunchRequest,
+    ) -> Result<VmLaunchRequest, DbError> {
+        let kernel = self
+            .approved_images
+            .get(&req.kernel_id)
+            .filter(|k| k.kind == VmImageKind::Kernel)
+            .ok_or_else(|| {
+                DbError::AuthError(format!(
+                    "Unapproved or missing kernel image_id '{}'",
+                    req.kernel_id
+                ))
+            })?
+            .clone();
+        let rootfs = self
+            .approved_images
+            .get(&req.rootfs_id)
+            .filter(|r| r.kind == VmImageKind::Rootfs)
+            .ok_or_else(|| {
+                DbError::AuthError(format!(
+                    "Unapproved or missing rootfs image_id '{}'",
+                    req.rootfs_id
+                ))
+            })?
+            .clone();
+
+        if let Some(ref caller_k_sha) = req.kernel_sha256 {
+            if !caller_k_sha.eq_ignore_ascii_case(&kernel.sha256_hex) {
+                return Err(DbError::InvalidData(
+                    "Requested kernel_sha256 does not match approved catalog digest".into(),
+                ));
+            }
+        }
+        if let Some(ref caller_r_sha) = req.rootfs_sha256 {
+            if !caller_r_sha.eq_ignore_ascii_case(&rootfs.sha256_hex) {
+                return Err(DbError::InvalidData(
+                    "Requested rootfs_sha256 does not match approved catalog digest".into(),
+                ));
+            }
+        }
+
+        Ok(VmLaunchRequest {
+            tenant_id: req.tenant_id.clone(),
+            vcpu_count: req.vcpu_count,
+            mem_size_mib: req.mem_size_mib,
+            disk_quota_mib: req.disk_quota_mib,
+            lease_duration_secs: req.lease_duration_secs.clamp(1, self.max_lease_secs),
+            kernel_path: kernel.local_path,
+            kernel_sha256: Some(kernel.sha256_hex),
+            rootfs_path: rootfs.local_path,
+            rootfs_sha256: Some(rootfs.sha256_hex),
+            boot_args: DEFAULT_SAFE_BOOT_ARGS.to_string(),
+            allow_outbound_network: req.allow_outbound_network,
+            env: req.env.clone(),
+        })
+    }
+
+    /// Launch a MicroVM strictly from approved content-addressed image catalog IDs (no raw host paths).
+    pub async fn launch_vm_approved(
+        &self,
+        req: ApprovedVmLaunchRequest,
+        lease_id: Option<String>,
+        host_node_id: Option<String>,
+    ) -> Result<VmInstanceRecord, DbError> {
+        let resolved = self.resolve_approved_launch_request(&req)?;
+        let mut rec = self.launch_vm(resolved).await?;
+        rec.lease_id = lease_id;
+        rec.host_node_id = host_node_id;
+        self.instances.insert(rec.vm_id.clone(), rec.clone());
+        Ok(rec)
     }
 
     /// Validate VM quotas, verify kernel/rootfs digests, and prepare isolated per-VM workspace & cgroups config.
@@ -162,23 +356,22 @@ impl ComputeVmManager {
             )));
         }
 
-        // Integrity check kernel and rootfs before launching untrusted tenant workload
-        verify_file_integrity(
-            &req.kernel_path,
-            0,
-            req.kernel_sha256.as_deref(),
-            None,
-        )?;
-        verify_file_integrity(
-            &req.rootfs_path,
-            0,
-            req.rootfs_sha256.as_deref(),
-            None,
-        )?;
+        // Fail closed unless both digests are supplied and verified
+        let k_sha = req.kernel_sha256.as_deref().ok_or_else(|| {
+            DbError::InvalidData("kernel_sha256 digest is mandatory for VM launch".into())
+        })?;
+        let r_sha = req.rootfs_sha256.as_deref().ok_or_else(|| {
+            DbError::InvalidData("rootfs_sha256 digest is mandatory for VM launch".into())
+        })?;
+        verify_file_integrity(&req.kernel_path, 0, Some(k_sha), None)?;
+        verify_file_integrity(&req.rootfs_path, 0, Some(r_sha), None)?;
 
         let vm_id = format!("vm-{}", uuid::Uuid::new_v4().simple());
+        let slot_idx = self.slot_counter.fetch_add(1, Ordering::Relaxed) % 4096;
         let workspace_dir = self.runtime_root.join(&vm_id);
+        let chroot_base_dir = self.runtime_root.join("jailer-chroot");
         std::fs::create_dir_all(&workspace_dir)?;
+        std::fs::create_dir_all(&chroot_base_dir)?;
 
         // Copy rootfs to per-VM overlay file so base artifact remains read-only
         let overlay_rootfs = workspace_dir.join("rootfs.ext4");
@@ -188,7 +381,9 @@ impl ComputeVmManager {
         let short_id = &vm_id[..10];
         let spec = FirecrackerMachineSpec {
             vm_id: vm_id.clone(),
+            slot_idx,
             workspace_dir,
+            chroot_base_dir,
             api_socket_path: api_socket,
             kernel_image_path: req.kernel_path.clone(),
             overlay_rootfs_path: overlay_rootfs,
@@ -197,10 +392,11 @@ impl ComputeVmManager {
             cgroup_memory_max_bytes: (req.mem_size_mib as u64 + 64) * 1024 * 1024,
             cgroup_cpu_max: format!("{} 100000", (req.vcpu_count as u64) * 100_000),
             pids_max: 256,
+            allow_outbound_network: req.allow_outbound_network,
             tap_iface: format!("tap-{}", short_id),
             guest_cidr: "172.16.0.2/30".to_string(),
             boot_args: if req.boot_args.is_empty() {
-                "console=ttyS0 reboot=k panic=1 pci=off".to_string()
+                DEFAULT_SAFE_BOOT_ARGS.to_string()
             } else {
                 req.boot_args.clone()
             },
@@ -210,7 +406,7 @@ impl ComputeVmManager {
 
     /// Generate Firecracker JSON configuration document ready for `--config-file` or UNIX API PUTs.
     pub fn render_firecracker_config_json(spec: &FirecrackerMachineSpec) -> serde_json::Value {
-        serde_json::json!({
+        let mut cfg = serde_json::json!({
             "boot-source": {
                 "kernel_image_path": spec.kernel_image_path,
                 "boot_args": spec.boot_args,
@@ -227,16 +423,19 @@ impl ComputeVmManager {
                 "smt": false,
                 "track_dirty_pages": false,
             },
-            "network-interfaces": [{
-                "iface_id": "eth0",
-                "host_dev_name": spec.tap_iface,
-            }],
             "vsock": {
                 "vsock_id": "1",
                 "guest_cid": 3,
                 "uds_path": spec.workspace_dir.join("v.sock"),
             }
-        })
+        });
+        if spec.allow_outbound_network {
+            cfg["network-interfaces"] = serde_json::json!([{
+                "iface_id": "eth0",
+                "host_dev_name": spec.tap_iface,
+            }]);
+        }
+        cfg
     }
 
     /// Provision and launch a MicroVM on Linux KVM hosts.
@@ -263,19 +462,37 @@ impl ComputeVmManager {
                 ));
             }
 
-            let mut cmd = if self.use_jailer && self.jailer_bin.exists() {
-                let mut c = tokio::process::Command::new(&self.jailer_bin);
+            let mut cmd = if self.use_jailer {
+                let resolved_jailer = resolve_executable_path(&self.jailer_bin).ok_or_else(|| {
+                    let _ = std::fs::remove_dir_all(&spec.workspace_dir);
+                    DbError::ConfigError(format!(
+                        "Firecracker Jailer is required (`use_jailer=true`) but binary '{}' was not found",
+                        self.jailer_bin.display()
+                    ))
+                })?;
+                let resolved_fc = resolve_executable_path(&self.firecracker_bin)
+                    .unwrap_or_else(|| self.firecracker_bin.clone());
+                let uid = 10_000u32 + spec.slot_idx;
+                let gid = 10_000u32 + spec.slot_idx;
+                let mut c = tokio::process::Command::new(resolved_jailer);
                 c.args([
                     "--id",
                     &spec.vm_id,
                     "--exec-file",
-                    &self.firecracker_bin.to_string_lossy(),
+                    &resolved_fc.to_string_lossy(),
                     "--uid",
-                    "1000",
+                    &uid.to_string(),
                     "--gid",
-                    "1000",
+                    &gid.to_string(),
+                    "--chroot-base-dir",
+                    &spec.chroot_base_dir.to_string_lossy(),
+                    "--new-pid-ns",
+                    "--seccomp-level",
+                    "2",
                     "--cgroup-version",
                     "2",
+                    "--cgroup",
+                    &format!("cpu.max={}", spec.cgroup_cpu_max),
                     "--cgroup",
                     &format!("memory.max={}", spec.cgroup_memory_max_bytes),
                     "--cgroup",
@@ -311,11 +528,13 @@ impl ComputeVmManager {
             let rec = VmInstanceRecord {
                 vm_id: spec.vm_id.clone(),
                 tenant_id: req.tenant_id,
+                lease_id: None,
+                host_node_id: None,
                 status: VmStatus::Running,
                 vcpu_count: spec.vcpu_count,
                 mem_size_mib: spec.mem_size_mib,
                 created_at_ms: now,
-                lease_expires_at_ms: now.saturating_add(req.lease_duration_secs * 1000),
+                lease_expires_at_ms: now.saturating_add(req.lease_duration_secs.clamp(1, self.max_lease_secs) * 1000),
                 api_socket: spec.api_socket_path,
                 pid,
                 last_error: None,
@@ -329,6 +548,9 @@ impl ComputeVmManager {
 
     /// Stop a VM and clean up its isolated workspace and socket.
     pub async fn stop_vm(&self, vm_id: &str) -> Result<VmInstanceRecord, DbError> {
+        if vm_id.is_empty() || !vm_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(DbError::InvalidData("Invalid VM identifier".into()));
+        }
         let mut entry = self
             .instances
             .get_mut(vm_id)
@@ -378,6 +600,22 @@ impl ComputeVmManager {
         }
         count
     }
+}
+
+fn resolve_executable_path(bin: &Path) -> Option<PathBuf> {
+    if bin.is_file() {
+        return Some(bin.to_path_buf());
+    }
+    let name = bin.file_name()?;
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn now_ms() -> u64 {

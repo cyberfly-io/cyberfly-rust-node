@@ -202,6 +202,20 @@ fn skip_gguf_array<R: Read>(r: &mut R, elem_type: u32, len: u64) -> Result<bool,
     Ok(true)
 }
 
+/// Escape Gemma 4 control / turn / multimodal marker tokens in untrusted text payloads
+/// to prevent turn injection or multimodal marker desync.
+pub fn sanitize_gemma4_user_text(input: &str) -> String {
+    input
+        .replace("<bos>", "")
+        .replace("<eos>", "")
+        .replace("<start_of_turn>", "<\\start_of_turn>")
+        .replace("<end_of_turn>", "<\\end_of_turn>")
+        .replace("<|image|>", "<\\|image|>")
+        .replace("<|audio|>", "<\\|audio|>")
+        .replace("<tool_response>", "<\\tool_response>")
+        .replace("</tool_response>", "<\\/tool_response>")
+}
+
 /// Format multi-turn messages using Gemma 4 turn tokens (`<start_of_turn>` / `<end_of_turn>`)
 /// with optional system instructions, tool declarations, and multimodal `<|image|>` / `<|audio|>` markers.
 pub fn format_gemma4_prompt(
@@ -213,7 +227,7 @@ pub fn format_gemma4_prompt(
     let mut system_blocks: Vec<String> = Vec::new();
     for msg in messages {
         if msg.role == ChatRole::System && !msg.content.trim().is_empty() {
-            system_blocks.push(msg.content.trim().to_string());
+            system_blocks.push(sanitize_gemma4_user_text(msg.content.trim()));
         }
     }
     if !tools.is_empty() {
@@ -253,17 +267,17 @@ pub fn format_gemma4_prompt(
             out.push_str("<tool_response>");
         }
         if msg.parts.is_empty() {
-            out.push_str(&msg.content);
+            out.push_str(&sanitize_gemma4_user_text(&msg.content));
         } else {
             for part in &msg.parts {
                 match part {
-                    ContentPart::Text { text } => out.push_str(text),
+                    ContentPart::Text { text } => out.push_str(&sanitize_gemma4_user_text(text)),
                     ContentPart::ImageBase64 { .. } => out.push_str("<|image|>"),
                     ContentPart::AudioBase64 { .. } => out.push_str("<|audio|>"),
                 }
             }
             if !msg.content.is_empty() {
-                out.push_str(&msg.content);
+                out.push_str(&sanitize_gemma4_user_text(&msg.content));
             }
         }
         if msg.role == ChatRole::Tool {
@@ -443,11 +457,11 @@ pub struct LlamaCppBackend {
     hardware: RwLock<HardwareRequirements>,
     state: RwLock<Option<LoadedLlamaState>>,
     kv_slots: Arc<KvSlotAllocator>,
-    active_requests: AtomicU32,
-    total_completed: AtomicU64,
-    total_failed: AtomicU64,
+    active_requests: Arc<AtomicU32>,
+    total_completed: Arc<AtomicU64>,
+    total_failed: Arc<AtomicU64>,
     last_error: RwLock<Option<String>>,
-    cancel_flags: RwLock<HashMap<String, Arc<AtomicBool>>>,
+    cancel_flags: Arc<RwLock<HashMap<String, Arc<AtomicBool>>>>,
     warmup_done: AtomicBool,
 }
 
@@ -460,11 +474,11 @@ impl LlamaCppBackend {
             hardware: RwLock::new(hardware),
             state: RwLock::new(None),
             kv_slots: Arc::new(KvSlotAllocator::new(4)),
-            active_requests: AtomicU32::new(0),
-            total_completed: AtomicU64::new(0),
-            total_failed: AtomicU64::new(0),
+            active_requests: Arc::new(AtomicU32::new(0)),
+            total_completed: Arc::new(AtomicU64::new(0)),
+            total_failed: Arc::new(AtomicU64::new(0)),
             last_error: RwLock::new(None),
-            cancel_flags: RwLock::new(HashMap::new()),
+            cancel_flags: Arc::new(RwLock::new(HashMap::new())),
             warmup_done: AtomicBool::new(false),
         }
     }
@@ -659,9 +673,17 @@ impl InferenceBackend for LlamaCppBackend {
                 let (tx, rx) = mpsc::channel::<Result<StreamChunk, DbError>>(32);
                 let slot = self.kv_slots.acquire().await?;
                 let guard = self.state.read().await;
-                let state = guard.as_ref().ok_or_else(|| {
-                    DbError::NotFound(format!("Model '{}' is not loaded", request.model_id))
-                })?;
+                let state = match guard.as_ref() {
+                    Some(s) => s,
+                    None => {
+                        drop(guard);
+                        self.kv_slots.release(slot).await;
+                        return Err(DbError::NotFound(format!(
+                            "Model '{}' is not loaded",
+                            request.model_id
+                        )));
+                    }
+                };
                 let model = state.model.clone();
                 let mmproj = state.mmproj.clone();
                 let ctx_len = state.spec.context_length.max(512);
@@ -669,10 +691,36 @@ impl InferenceBackend for LlamaCppBackend {
                 let cancel = request.cancel.clone();
                 drop(guard);
 
+                self.active_requests.fetch_add(1, Ordering::Relaxed);
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                self.cancel_flags
+                    .write()
+                    .await
+                    .insert(req_id.clone(), Arc::clone(&cancel_flag));
+
+                // Propagate external per-flag cancellation into CancellationHandle
+                let poll_cancel = cancel.clone();
+                let poll_flag = Arc::clone(&cancel_flag);
+                tokio::spawn(async move {
+                    while !poll_cancel.is_cancelled() {
+                        if poll_flag.load(Ordering::SeqCst) {
+                            poll_cancel.cancel();
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    }
+                });
+
                 let kv_slots = Arc::clone(&self.kv_slots);
+                let active_ctr = Arc::clone(&self.active_requests);
+                let completed_ctr = Arc::clone(&self.total_completed);
+                let failed_ctr = Arc::clone(&self.total_failed);
+                let cancel_flags_map = Arc::clone(&self.cancel_flags);
+                let cleanup_req_id = req_id.clone();
+
                 tokio::spawn(async move {
                     let t0 = std::time::Instant::now();
-                    let _ = run_llama_chat_blocking(
+                    let run_res = run_llama_chat_blocking(
                         req_id,
                         model,
                         mmproj,
@@ -686,9 +734,19 @@ impl InferenceBackend for LlamaCppBackend {
                         t0,
                     )
                     .await;
+                    match run_res {
+                        Ok(()) => {
+                            completed_ctr.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            failed_ctr.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    cancel_flags_map.write().await.remove(&cleanup_req_id);
+                    active_ctr.fetch_sub(1, Ordering::Relaxed);
                     kv_slots.release(slot).await;
                 });
-                self.total_completed.fetch_add(1, Ordering::Relaxed);
+
                 return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)) as InferenceStream);
             }
 
@@ -989,34 +1047,66 @@ async fn run_llama_chat_blocking(
             for part in &msg.parts {
                 match part {
                     ContentPart::ImageBase64 { data_base64, .. } => {
+                        const MAX_MM_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+                        const MAX_MM_IMAGE_PIXELS: u64 = 16_000_000;
+                        const MAX_MM_IMAGE_DIM: u32 = 8192;
+                        if data_base64.len() > MAX_MM_IMAGE_BYTES * 2 {
+                            return Err(DbError::InvalidData(
+                                "Multimodal base64 image payload exceeds limit".into(),
+                            ));
+                        }
                         let bytes = BASE64
                             .decode(data_base64.trim())
                             .map_err(|e| DbError::InvalidData(format!("Invalid base64 image: {}", e)))?;
-                        let img = image::load_from_memory(&bytes)
-                            .map_err(|e| DbError::InvalidData(format!("Image decode failed: {}", e)))?
-                            .to_rgb8();
+                        let img = crate::security::decode_image_bounded(
+                            &bytes,
+                            MAX_MM_IMAGE_BYTES,
+                            MAX_MM_IMAGE_PIXELS,
+                            MAX_MM_IMAGE_DIM,
+                        )?
+                        .to_rgb8();
                         bitmaps.push(
                             MtmdBitmap::from_rgb(img.width(), img.height(), img.as_raw())
                                 .map_err(|e| DbError::InternalError(e.to_string()))?,
                         );
                     }
                     ContentPart::AudioBase64 { data_base64, .. } => {
+                        const MAX_MM_AUDIO_BYTES: usize = 32 * 1024 * 1024;
+                        const MAX_MM_AUDIO_SAMPLES: usize = 48_000 * 120;
+                        if data_base64.len() > MAX_MM_AUDIO_BYTES * 2 {
+                            return Err(DbError::InvalidData(
+                                "Multimodal base64 audio payload exceeds limit".into(),
+                            ));
+                        }
                         let bytes = BASE64
                             .decode(data_base64.trim())
                             .map_err(|e| DbError::InvalidData(format!("Invalid base64 audio: {}", e)))?;
+                        if bytes.len() > MAX_MM_AUDIO_BYTES {
+                            return Err(DbError::InvalidData(
+                                "Audio WAV payload exceeds 32 MiB limit".into(),
+                            ));
+                        }
                         let mut cursor = std::io::Cursor::new(&bytes);
                         let mut reader = hound::WavReader::new(&mut cursor)
                             .map_err(|e| DbError::InvalidData(format!("WAV audio decode failed: {}", e)))?;
                         let spec = reader.spec();
+                        let sample_count = reader.duration() as usize * (spec.channels.max(1) as usize);
+                        if sample_count > MAX_MM_AUDIO_SAMPLES {
+                            return Err(DbError::InvalidData(
+                                "Audio duration/samples exceed safety limit".into(),
+                            ));
+                        }
                         let pcm: Vec<f32> = match spec.sample_format {
                             hound::SampleFormat::Float => reader
                                 .samples::<f32>()
+                                .take(MAX_MM_AUDIO_SAMPLES)
                                 .filter_map(Result::ok)
                                 .collect(),
                             hound::SampleFormat::Int => {
                                 let scale = ((1i64 << (spec.bits_per_sample.saturating_sub(1))) as f32).max(1.0);
                                 reader
                                     .samples::<i32>()
+                                    .take(MAX_MM_AUDIO_SAMPLES)
                                     .filter_map(Result::ok)
                                     .map(|s| s as f32 / scale)
                                     .collect()

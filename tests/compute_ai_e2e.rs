@@ -296,6 +296,7 @@ fn spawn_test_server(
     Arc<AtomicBool>,
     Arc<MeteringLedger>,
     Arc<LeaseAdmissionController>,
+    Arc<ComputeVmManager>,
     tempfile::TempDir,
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -339,7 +340,7 @@ fn spawn_test_server(
         registry,
         scheduler,
         admission: Arc::clone(&admission),
-        compute_vm,
+        compute_vm: Arc::clone(&compute_vm),
         metering: Arc::clone(&metering),
         rate_limiter: Arc::new(TenantRateLimiter::new(rpm, 100_000)),
         audit: Arc::new(AuditLogger::new(true, 64)),
@@ -347,9 +348,17 @@ fn spawn_test_server(
         endpoint: None,
         local_node_id: "local-test-node".into(),
         data_dir: dir.path().to_path_buf(),
-        api_keys: vec!["secret-test-key-123".into()],
+        api_keys: vec![
+            "tenant-e2e:secret-test-key-123".into(),
+            "ratelimit-tenant:secret-rl-key".into(),
+        ],
         require_auth,
         allow_remote_routing: false,
+        compute_enabled: true,
+        max_input_bytes: 16 * 1024 * 1024,
+        max_tts_chars: 10_000,
+        request_owners: Default::default(),
+        remote_vm_hosts: Default::default(),
     };
 
     tokio::spawn(async move {
@@ -393,13 +402,14 @@ fn spawn_test_server(
         cancel_flag,
         metering,
         admission,
+        compute_vm,
         dir,
     )
 }
 
 #[tokio::test]
 async fn test_http_v1_end_to_end_chat_sse_embeddings_ocr_tts_auth_metering() {
-    let (base, _cancel_flag, metering, admission, dir) = spawn_test_server(true, 100);
+    let (base, _cancel_flag, metering, admission, compute_vm, dir) = spawn_test_server(true, 100);
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     let client = reqwest::Client::new();
 
@@ -549,12 +559,48 @@ async fn test_http_v1_end_to_end_chat_sse_embeddings_ocr_tts_auth_metering() {
         MeteringLedger::verify_record_signature(&rec).unwrap();
     }
 
-    // 9. VM launch digest failure atomically releases acquired lease (zero RAM/slot leak)
+    // 9. VM launch host path injection is blocked and approved-catalog digest failure atomically releases lease
     let free_before = admission.free_ram_bytes();
     let k = dir.path().join("vmlinux");
     let r = dir.path().join("rootfs.ext4");
     std::fs::write(&k, b"kernel").unwrap();
     std::fs::write(&r, b"rootfs").unwrap();
+    compute_vm
+        .register_approved_image(cyberfly_rust_node::compute::ApprovedVmImage {
+            image_id: "approved-kernel".into(),
+            kind: cyberfly_rust_node::compute::VmImageKind::Kernel,
+            sha256_hex: hex::encode(Sha256::digest(b"kernel")),
+            size_bytes: 6,
+            local_path: k.clone(),
+        })
+        .unwrap();
+    compute_vm
+        .register_approved_image(cyberfly_rust_node::compute::ApprovedVmImage {
+            image_id: "approved-rootfs".into(),
+            kind: cyberfly_rust_node::compute::VmImageKind::Rootfs,
+            sha256_hex: hex::encode(Sha256::digest(b"rootfs")),
+            size_bytes: 6,
+            local_path: r.clone(),
+        })
+        .unwrap();
+
+    // Direct host path attempt must fail closed
+    let host_path_vm = client
+        .post(format!("{}/v1/compute/instances", base))
+        .bearer_auth("secret-test-key-123")
+        .json(&serde_json::json!({
+            "vcpu_count": 1,
+            "mem_size_mib": 128,
+            "kernel_path": k,
+            "rootfs_path": r,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(host_path_vm.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(admission.free_ram_bytes(), free_before);
+
+    // Mismatched approved image digest atomically releases acquired lease (zero RAM/slot leak)
     let bad_vm = client
         .post(format!("{}/v1/compute/instances", base))
         .bearer_auth("secret-test-key-123")
@@ -562,9 +608,9 @@ async fn test_http_v1_end_to_end_chat_sse_embeddings_ocr_tts_auth_metering() {
         .json(&serde_json::json!({
             "vcpu_count": 1,
             "mem_size_mib": 128,
-            "kernel_path": k,
+            "kernel_id": "approved-kernel",
             "kernel_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-            "rootfs_path": r,
+            "rootfs_id": "approved-rootfs",
             "rootfs_sha256": hex::encode(Sha256::digest(b"rootfs"))
         }))
         .send()
@@ -576,14 +622,14 @@ async fn test_http_v1_end_to_end_chat_sse_embeddings_ocr_tts_auth_metering() {
 
 #[tokio::test]
 async fn test_rate_limiter_returns_429_via_http() {
-    let (base, _cancel, _m, _a, _d) = spawn_test_server(true, 2);
+    let (base, _cancel, _m, _a, _vm, _d) = spawn_test_server(true, 2);
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     let client = reqwest::Client::new();
 
     for _ in 0..2 {
         let r = client
             .get(format!("{}/v1/capacity", base))
-            .bearer_auth("secret-test-key-123")
+            .bearer_auth("secret-rl-key")
             .header("x-tenant-id", "ratelimit-tenant")
             .send()
             .await
@@ -592,7 +638,7 @@ async fn test_rate_limiter_returns_429_via_http() {
     }
     let third = client
         .get(format!("{}/v1/capacity", base))
-        .bearer_auth("secret-test-key-123")
+        .bearer_auth("secret-rl-key")
         .header("x-tenant-id", "ratelimit-tenant")
         .send()
         .await

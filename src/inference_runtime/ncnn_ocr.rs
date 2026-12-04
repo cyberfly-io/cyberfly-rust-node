@@ -26,6 +26,8 @@ use tracing::{info, warn};
 /// Maximum decoded image byte count & pixel guard (prevents image decompression bombs).
 pub const MAX_OCR_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_OCR_PIXELS: u64 = 32_000_000;
+pub const MAX_OCR_IMAGE_DIM: u32 = 8192;
+pub const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
 
 /// Detection / recognition parameters verified against `qefro/pp-OCRv5-6-ncnn/configs/`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,15 +199,12 @@ pub fn decode_and_validate_image(bytes: &[u8]) -> Result<RgbImage, DbError> {
         }
     }
 
-    let dyn_img = image::load_from_memory(bytes)
-        .map_err(|e| DbError::InvalidData(format!("Failed to decode image: {}", e)))?;
-    let (w, h) = dyn_img.dimensions();
-    if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > MAX_OCR_PIXELS {
-        return Err(DbError::InvalidData(format!(
-            "Image dimensions {}x{} exceed safety limits",
-            w, h
-        )));
-    }
+    let dyn_img = crate::security::decode_image_bounded(
+        bytes,
+        MAX_OCR_IMAGE_BYTES,
+        MAX_OCR_PIXELS,
+        MAX_OCR_IMAGE_DIM,
+    )?;
     Ok(dyn_img.to_rgb8())
 }
 
@@ -674,11 +673,19 @@ fn is_arabic_char(c: char) -> bool {
         || ('\u{FE70}'..='\u{FEFF}').contains(&c)
 }
 
-/// Render PDF bytes to PNG page images in an isolated temporary directory using `pdftoppm`.
+/// Render PDF bytes to PNG page images in an isolated temporary directory using `pdftoppm`
+/// with strict size, dimension, environment, timeout, and Linux RLIMIT caps.
 pub async fn render_pdf_pages_sandboxed(
     pdf_bytes: &[u8],
     max_pages: u32,
 ) -> Result<Vec<RgbImage>, DbError> {
+    if pdf_bytes.len() > MAX_PDF_BYTES {
+        return Err(DbError::InvalidData(format!(
+            "PDF payload {} bytes exceeds limit {}",
+            pdf_bytes.len(),
+            MAX_PDF_BYTES
+        )));
+    }
     if !pdf_bytes.starts_with(b"%PDF-") {
         return Err(DbError::InvalidData("Invalid PDF header".into()));
     }
@@ -687,26 +694,51 @@ pub async fn render_pdf_pages_sandboxed(
     tokio::fs::write(&pdf_path, pdf_bytes).await?;
     let out_prefix = tmp.path().join("page");
 
-    let status = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        tokio::process::Command::new("pdftoppm")
-            .args([
-                "-png",
-                "-r",
-                "200",
-                "-f",
-                "1",
-                "-l",
-                &max_pages.max(1).to_string(),
-            ])
-            .arg(&pdf_path)
-            .arg(&out_prefix)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .status(),
-    )
+    let mut cmd = tokio::process::Command::new("pdftoppm");
+    cmd.args([
+        "-png",
+        "-r",
+        "150",
+        "-scale-to",
+        "2048",
+        "-f",
+        "1",
+        "-l",
+        &max_pages.clamp(1, 100).to_string(),
+    ])
+    .arg(&pdf_path)
+    .arg(&out_prefix)
+    .env_clear()
+    .env("PATH", std::env::var("PATH").unwrap_or_default())
+    .current_dir(tmp.path())
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+
+    #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(|| {
+            let mem_lim = libc::rlimit {
+                rlim_cur: 1024 * 1024 * 1024,
+                rlim_max: 1024 * 1024 * 1024,
+            };
+            libc::setrlimit(libc::RLIMIT_AS, &mem_lim);
+            let cpu_lim = libc::rlimit {
+                rlim_cur: 25,
+                rlim_max: 30,
+            };
+            libc::setrlimit(libc::RLIMIT_CPU, &cpu_lim);
+            let fsize_lim = libc::rlimit {
+                rlim_cur: 64 * 1024 * 1024,
+                rlim_max: 64 * 1024 * 1024,
+            };
+            libc::setrlimit(libc::RLIMIT_FSIZE, &fsize_lim);
+            Ok(())
+        });
+    }
+
+    let status = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.status())
     .await
     .map_err(|_| DbError::TimeoutError("Sandboxed PDF rendering timed out".into()))?
     .map_err(|e| {
