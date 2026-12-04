@@ -271,6 +271,6 @@ Potential improvements for future versions:
 
 ## Related Documentation
 
-- [GRAPHQL_EXAMPLES.md](../GRAPHQL_EXAMPLES.md) - Full GraphQL API examples
+- [GraphQL query mapping](../client-sdk/GRAPHQL_QUERY_MAPPING.md) - Full GraphQL API examples
 - [Stream Operations](../README.md#streams) - Overview of stream data type
 - [GraphQL API](../src/graphql.rs) - Implementation source code
