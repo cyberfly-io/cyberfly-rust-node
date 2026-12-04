@@ -66,13 +66,38 @@ impl MeteringLedger {
         }
     }
 
+    fn canonical_signing_payload(record: &UsageRecord) -> Result<Vec<u8>, DbError> {
+        let vm_micros = (record.vm_vcpu_secs * 1_000_000.0).round() as i64;
+        let cost_micros = (record.cost_units * 1_000_000.0).round() as i64;
+        serde_json::to_vec(&serde_json::json!({
+            "usage_id": record.usage_id,
+            "request_id": record.request_id,
+            "lease_id": record.lease_id,
+            "tenant_id": record.tenant_id,
+            "worker_node_id": record.worker_node_id,
+            "model_id": record.model_id,
+            "service_kind": record.service_kind,
+            "prompt_tokens": record.prompt_tokens,
+            "completion_tokens": record.completion_tokens,
+            "total_tokens": record.total_tokens,
+            "ocr_pages": record.ocr_pages,
+            "tts_chars": record.tts_chars,
+            "audio_duration_ms": record.audio_duration_ms,
+            "vm_vcpu_micros": vm_micros,
+            "compute_latency_ms": record.compute_latency_ms,
+            "cost_micros": cost_micros,
+            "currency": record.currency,
+            "created_at_ms": record.created_at_ms,
+            "signer_pubkey_hex": record.signer_pubkey_hex,
+        }))
+        .map_err(Into::into)
+    }
+
     pub fn sign_record(record: &mut UsageRecord, signing_key: &SigningKey) -> Result<(), DbError> {
-        let mut canonical = record.clone();
-        canonical.signature_hex = None;
-        canonical.signer_pubkey_hex = Some(hex::encode(signing_key.verifying_key().to_bytes()));
-        let bytes = serde_json::to_vec(&canonical)?;
+        record.signature_hex = None;
+        record.signer_pubkey_hex = Some(hex::encode(signing_key.verifying_key().to_bytes()));
+        let bytes = Self::canonical_signing_payload(record)?;
         let sig = signing_key.sign(&bytes);
-        record.signer_pubkey_hex = canonical.signer_pubkey_hex;
         record.signature_hex = Some(hex::encode(sig.to_bytes()));
         Ok(())
     }
@@ -99,9 +124,7 @@ impl MeteringLedger {
             .map_err(|e| DbError::SignatureError(e.to_string()))?;
         let sig = Signature::from_bytes(&sig_arr);
 
-        let mut canonical = record.clone();
-        canonical.signature_hex = None;
-        let payload = serde_json::to_vec(&canonical)?;
+        let payload = Self::canonical_signing_payload(record)?;
         vk.verify(&payload, &sig)
             .map_err(|e| DbError::SignatureError(format!("Usage receipt signature invalid: {}", e)))
     }

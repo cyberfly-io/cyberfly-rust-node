@@ -491,6 +491,127 @@ impl InferenceRuntimeManager {
     }
 }
 
+/// Auto-register and load any verified installed models from `ModelRegistry` into `InferenceRuntimeManager`.
+///
+/// Missing weights or optional features compiled out do not abort node startup; each backend failure
+/// is logged so storage-only and hybrid nodes degrade gracefully.
+pub async fn bootstrap_installed_backends(
+    registry: &crate::model_registry::ModelRegistry,
+    runtime: &InferenceRuntimeManager,
+    config: &crate::config::Config,
+) -> usize {
+    if !config.inference.enabled {
+        return 0;
+    }
+    let Ok(manifests) = registry.list_manifests() else {
+        return 0;
+    };
+    let mut loaded_count = 0usize;
+
+    for manifest in manifests {
+        if !config.inference.allowed_models.is_empty()
+            && !config
+                .inference
+                .allowed_models
+                .iter()
+                .any(|m| m == &manifest.model_id)
+        {
+            continue;
+        }
+        let Ok(Some(installed)) = registry.get_installed(&manifest.model_id) else {
+            continue;
+        };
+
+        let mut primary_file = installed.install_dir.clone();
+        let mut aux_files = HashMap::new();
+        for asset in &manifest.files {
+            let p = installed.install_dir.join(&asset.relative_path);
+            if asset.role == "weights" || asset.role == "det" {
+                if primary_file == installed.install_dir && p.exists() {
+                    primary_file = p.clone();
+                }
+            }
+            if p.exists() {
+                aux_files.insert(asset.role.clone(), p);
+            }
+        }
+        if !config.inference.llama.enable_mmproj {
+            aux_files.remove("mmproj");
+        }
+        if !config.inference.llama.enable_speculative {
+            aux_files.remove("speculative");
+        }
+
+        let spec = ModelLoadSpec {
+            model_id: manifest.model_id.clone(),
+            revision: manifest.revision.clone(),
+            model_dir: installed.install_dir.clone(),
+            primary_file,
+            aux_files,
+            context_length: config.inference.llama.context_length,
+            threads: config.inference.llama.threads,
+            gpu_layers: config.inference.llama.gpu_layers,
+            use_gpu: config.inference.llama.gpu_layers > 0 || config.inference.ocr.use_vulkan,
+        };
+
+        let backend: Option<Arc<dyn InferenceBackend>> = match manifest.capabilities.backend {
+            BackendKind::LlamaCpp if config.inference.llama.enabled => Some(Arc::new(
+                llama_backend::LlamaCppEngine::new(manifest.capabilities.clone(), manifest.hardware.clone()),
+            )),
+            BackendKind::NcnnOcr if config.inference.ocr.enabled => {
+                let ocr_cfg = ncnn_ocr::OcrPipelineConfig {
+                    profile: config.inference.ocr.default_profile.clone(),
+                    max_side_len: config.inference.ocr.max_side_len,
+                    box_thres: config.inference.ocr.box_threshold,
+                    bitmap_thres: config.inference.ocr.bitmap_threshold,
+                    unclip_ratio: config.inference.ocr.unclip_ratio,
+                    enable_angle_cls: config.inference.ocr.enable_angle_cls,
+                    use_vulkan: config.inference.ocr.use_vulkan,
+                    pool_size: config.inference.ocr.worker_threads.max(1),
+                    max_pdf_pages: config.inference.ocr.max_pdf_pages,
+                    ..Default::default()
+                };
+                Some(Arc::new(ncnn_ocr::NcnnOcrEngine::new(
+                    manifest.capabilities.clone(),
+                    manifest.hardware.clone(),
+                    ocr_cfg,
+                )))
+            }
+            BackendKind::MithiOnnx if config.inference.tts.enabled && config.inference.tts.mithi_enabled => {
+                Some(Arc::new(mithi_tts::MithiOnnxEngine::new(
+                    manifest.capabilities.clone(),
+                    manifest.hardware.clone(),
+                )))
+            }
+            BackendKind::SupertonicOnnx
+                if config.inference.tts.enabled && config.inference.tts.supertonic_enabled =>
+            {
+                Some(Arc::new(supertonic_tts::SupertonicOnnxEngine::new(
+                    manifest.capabilities.clone(),
+                    manifest.hardware.clone(),
+                )))
+            }
+            _ => None,
+        };
+
+        if let Some(eng) = backend {
+            match eng.load_model(spec).await {
+                Ok(()) => {
+                    let _ = eng.warmup().await;
+                    runtime.register_backend(manifest.model_id.clone(), eng).await;
+                    loaded_count += 1;
+                    tracing::info!(model_id = %manifest.model_id, "Registered verified local inference backend");
+                }
+                Err(e) => {
+                    tracing::warn!(model_id = %manifest.model_id, error = %e, "Skipped loading installed model on startup");
+                }
+            }
+        }
+    }
+
+    loaded_count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

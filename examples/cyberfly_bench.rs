@@ -12,7 +12,7 @@ use cyberfly_rust_node::inference_runtime::llama_backend::{
     l2_normalize_and_truncate, mean_pool_embeddings,
 };
 use cyberfly_rust_node::inference_runtime::ncnn_ocr::{
-    ctc_greedy_decode, extract_db_boxes, DbPostProcessConfig,
+    ctc_greedy_decode, extract_db_boxes, OcrPipelineConfig,
 };
 use cyberfly_rust_node::inference_runtime::tts_normalize::{
     encode_audio_bytes, normalize_cod_mixed_text,
@@ -81,12 +81,12 @@ fn main() {
             prob[y * 256 + x] = 0.92;
         }
     }
-    let cfg = DbPostProcessConfig::default();
+    let cfg = OcrPipelineConfig::default();
     bench_op("ocr_db_box_extract_256x256", 200, || {
-        let _ = extract_db_boxes(&prob, 256, 256, 512, 512, &cfg);
+        let _ = extract_db_boxes(&prob, 256, 256, 512, 512, 0.5, 0.5, &cfg);
     });
 
-    let dict: Vec<String> = (0..127).map(|i| format!("{}", (i % 10))).collect();
+    let dict: Vec<String> = (0..128).map(|i| format!("{}", (i % 10))).collect();
     let logits = vec![0.1f32; 40 * 128];
     bench_op("ocr_ctc_greedy_decode_40x128", 2_000, || {
         let _ = ctc_greedy_decode(&logits, 40, 128, &dict);

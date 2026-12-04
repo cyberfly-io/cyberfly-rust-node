@@ -779,6 +779,84 @@ pub async fn call_remote_compute_unary(
     resp.ok_or_else(|| DbError::NetworkError("Remote peer closed QUIC stream without response".into()))
 }
 
+/// Client helper: connect over `/cyberfly/compute/1` and open a pre-commit validated `InferenceStream`.
+///
+/// Reads the first chunk/error frame before returning the stream so callers can perform pre-commit
+/// failover across multiple candidate peers before emitting any response tokens to clients.
+pub async fn call_remote_compute_stream(
+    endpoint: &iroh::Endpoint,
+    peer_id: EndpointId,
+    request: &ComputeRpcRequest,
+) -> Result<crate::inference_runtime::InferenceStream, DbError> {
+    let conn = endpoint
+        .connect(peer_id, CYBERFLY_COMPUTE_ALPN)
+        .await
+        .map_err(|e| DbError::NetworkError(format!("QUIC connect to {} failed: {}", peer_id, e)))?;
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| DbError::NetworkError(format!("QUIC open_bi failed: {}", e)))?;
+    write_rpc_frame(&mut send, request).await?;
+    let _ = send.finish();
+
+    let first: ComputeRpcResponse = read_rpc_frame(&mut recv)
+        .await?
+        .ok_or_else(|| DbError::NetworkError("Remote peer closed stream before first chunk".into()))?;
+
+    let first_item = match first {
+        ComputeRpcResponse::StreamChunk(c) => Ok(c),
+        ComputeRpcResponse::InferenceResult(resp) => Ok(StreamChunk {
+            request_id: resp.request_id,
+            index: 0,
+            text_delta: match resp.output {
+                crate::inference_runtime::InferenceOutput::ChatCompletion { text, .. } => Some(text),
+                other => serde_json::to_string(&other).ok(),
+            },
+            audio_pcm_bytes: None,
+            finish_reason: Some("stop".to_string()),
+            accounting: Some(resp.accounting),
+        }),
+        ComputeRpcResponse::Error { message, .. } => {
+            return Err(DbError::InternalError(message));
+        }
+        other => {
+            return Err(DbError::NetworkError(format!(
+                "Unexpected initial QUIC stream frame: {:?}",
+                other
+            )));
+        }
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<StreamChunk, DbError>>(32);
+    tokio::spawn(async move {
+        if tx.send(first_item).await.is_err() {
+            return;
+        }
+        loop {
+            match read_rpc_frame::<_, ComputeRpcResponse>(&mut recv).await {
+                Ok(Some(ComputeRpcResponse::StreamChunk(chunk))) => {
+                    let done = chunk.finish_reason.is_some();
+                    if tx.send(Ok(chunk)).await.is_err() || done {
+                        break;
+                    }
+                }
+                Ok(Some(ComputeRpcResponse::Error { message, .. })) => {
+                    let _ = tx.send(Err(DbError::InternalError(message))).await;
+                    break;
+                }
+                Ok(None) => break,
+                Ok(Some(_)) => {}
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

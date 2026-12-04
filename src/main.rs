@@ -85,6 +85,19 @@ async fn main() -> Result<()> {
     // Support isolated subprocess inference worker mode cleanly before initializing network/ports
     if std::env::args().any(|a| a == "--inference-worker") {
         let rt = std::sync::Arc::new(inference_runtime::InferenceRuntimeManager::new());
+        if let Ok(cfg) = config::Config::load() {
+            let worker_data_dir = std::path::PathBuf::from(&cfg.node.data_dir);
+            if let Ok(sled_db) = sled::open(worker_data_dir.join("runtime_worker_sled")) {
+                if let Ok(reg) = model_registry::ModelRegistry::open(
+                    sled_db,
+                    worker_data_dir.join("models"),
+                    cfg.resources.max_disk_bytes,
+                    cfg.inference.trusted_publishers.clone(),
+                ) {
+                    let _ = inference_runtime::bootstrap_installed_backends(&reg, &rt, &cfg).await;
+                }
+            }
+        }
         return inference_runtime::worker::run_stdio_worker_loop(move |req| {
             let rt = std::sync::Arc::clone(&rt);
             Box::pin(async move {
@@ -310,6 +323,13 @@ async fn main() -> Result<()> {
         config.inference.trusted_publishers.clone(),
     )?);
     let runtime_manager = std::sync::Arc::new(inference_runtime::InferenceRuntimeManager::new());
+    let loaded_backends = inference_runtime::bootstrap_installed_backends(
+        &model_registry,
+        &runtime_manager,
+        &config,
+    )
+    .await;
+    tracing::info!(loaded_backends, "Initialized unified inference runtime backends from verified registry");
 
     let ram_budget = if config.resources.max_ram_bytes > 0 {
         config.resources.max_ram_bytes

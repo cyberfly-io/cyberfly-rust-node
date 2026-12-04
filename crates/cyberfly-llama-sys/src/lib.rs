@@ -67,6 +67,39 @@ pub mod ffi {
         _private: [u8; 0],
     }
 
+    #[repr(C)]
+    pub struct mtmd_input_chunk {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct mtmd_input_chunks {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct mtmd_image_tokens {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum mtmd_input_chunk_type {
+        Text = 0,
+        Image = 1,
+        Audio = 2,
+        Count = 3,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct mtmd_input_text {
+        pub text: *const c_char,
+        pub text_len: usize,
+        pub add_special: bool,
+        pub parse_special: bool,
+    }
+
     pub type llama_memory_t = *mut c_void;
 
     #[repr(C)]
@@ -215,9 +248,11 @@ pub mod ffi {
 
         pub fn llama_model_get_vocab(model: *const llama_model) -> *const llama_vocab;
         pub fn llama_model_n_embd(model: *const llama_model) -> i32;
+        pub fn llama_model_n_embd_inp(model: *const llama_model) -> i32;
         pub fn llama_model_n_ctx_train(model: *const llama_model) -> i32;
         pub fn llama_model_n_layer(model: *const llama_model) -> i32;
         pub fn llama_model_n_head_kv(model: *const llama_model) -> i32;
+        pub fn llama_set_causal_attn(ctx: *mut llama_context, causal_attn: bool);
         pub fn llama_model_chat_template(
             model: *const llama_model,
             name: *const c_char,
@@ -307,6 +342,7 @@ pub mod ffi {
             grammar_root: *const c_char,
         ) -> *mut llama_sampler;
 
+        pub fn mtmd_default_marker() -> *const c_char;
         pub fn mtmd_context_params_default() -> mtmd_context_params;
         pub fn mtmd_init_from_file(
             mmproj_fname: *const c_char,
@@ -316,6 +352,36 @@ pub mod ffi {
         pub fn mtmd_free(ctx: *mut mtmd_context);
         pub fn mtmd_support_vision(ctx: *const mtmd_context) -> bool;
         pub fn mtmd_support_audio(ctx: *const mtmd_context) -> bool;
+        pub fn mtmd_decode_use_non_causal(
+            ctx: *const mtmd_context,
+            chunk: *const mtmd_input_chunk,
+        ) -> bool;
+        pub fn mtmd_bitmap_init(nx: u32, ny: u32, data: *const u8) -> *mut mtmd_bitmap;
+        pub fn mtmd_bitmap_init_from_audio(n_samples: usize, data: *const c_float) -> *mut mtmd_bitmap;
+        pub fn mtmd_bitmap_free(bitmap: *mut mtmd_bitmap);
+        pub fn mtmd_input_chunks_init() -> *mut mtmd_input_chunks;
+        pub fn mtmd_input_chunks_size(chunks: *const mtmd_input_chunks) -> usize;
+        pub fn mtmd_input_chunks_get(
+            chunks: *const mtmd_input_chunks,
+            idx: usize,
+        ) -> *const mtmd_input_chunk;
+        pub fn mtmd_input_chunks_free(chunks: *mut mtmd_input_chunks);
+        pub fn mtmd_input_chunk_get_type(chunk: *const mtmd_input_chunk) -> mtmd_input_chunk_type;
+        pub fn mtmd_input_chunk_get_tokens_text(
+            chunk: *const mtmd_input_chunk,
+            n_tokens_output: *mut usize,
+        ) -> *const llama_token;
+        pub fn mtmd_input_chunk_get_n_tokens(chunk: *const mtmd_input_chunk) -> usize;
+        pub fn mtmd_input_chunk_get_n_pos(chunk: *const mtmd_input_chunk) -> llama_pos;
+        pub fn mtmd_tokenize(
+            ctx: *const mtmd_context,
+            output: *mut mtmd_input_chunks,
+            text: *const mtmd_input_text,
+            bitmaps: *const *const mtmd_bitmap,
+            n_bitmaps: usize,
+        ) -> i32;
+        pub fn mtmd_encode_chunk(ctx: *mut mtmd_context, chunk: *const mtmd_input_chunk) -> i32;
+        pub fn mtmd_get_output_embd(ctx: *mut mtmd_context) -> *mut c_float;
     }
 }
 
@@ -363,6 +429,10 @@ impl LlamaModel {
 
     pub fn n_embd(&self) -> usize {
         unsafe { ffi::llama_model_n_embd(self.raw.as_ptr()).max(0) as usize }
+    }
+
+    pub fn n_embd_inp(&self) -> usize {
+        unsafe { ffi::llama_model_n_embd_inp(self.raw.as_ptr()).max(0) as usize }
     }
 
     pub fn n_ctx_train(&self) -> u32 {
@@ -580,6 +650,55 @@ impl LlamaContext {
         Ok(())
     }
 
+    /// Decode continuous embeddings produced by `MtmdContext` for image/audio chunks.
+    pub fn decode_embeddings(
+        &mut self,
+        embd: &[f32],
+        n_tokens: i32,
+        n_embd_inp: usize,
+        seq_id: i32,
+        pos0: i32,
+        non_causal: bool,
+    ) -> Result<(), LlamaSysError> {
+        if n_tokens <= 0 {
+            return Ok(());
+        }
+        let expected_len = (n_tokens as usize) * n_embd_inp;
+        if embd.len() < expected_len {
+            return Err(LlamaSysError::InvalidInput(format!(
+                "Embedding slice {} smaller than expected {}",
+                embd.len(),
+                expected_len
+            )));
+        }
+        if non_causal {
+            unsafe { ffi::llama_set_causal_attn(self.raw.as_ptr(), false) };
+        }
+        let mut batch = unsafe { ffi::llama_batch_init(n_tokens, n_embd_inp as i32, 1) };
+        unsafe {
+            batch.n_tokens = n_tokens;
+            std::ptr::copy_nonoverlapping(embd.as_ptr(), batch.embd, expected_len);
+            for i in 0..(n_tokens as usize) {
+                *batch.pos.add(i) = pos0 + i as i32;
+                *batch.n_seq_id.add(i) = 1;
+                *(*batch.seq_id.add(i)) = seq_id;
+                *batch.logits.add(i) = if i + 1 == n_tokens as usize { 1 } else { 0 };
+            }
+        }
+        let rc = unsafe { ffi::llama_decode(self.raw.as_ptr(), batch) };
+        unsafe { ffi::llama_batch_free(batch) };
+        if non_causal {
+            unsafe { ffi::llama_set_causal_attn(self.raw.as_ptr(), true) };
+        }
+        if rc != 0 {
+            return Err(LlamaSysError::Native {
+                code: rc,
+                message: "llama_decode(embeddings) returned non-zero status".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn get_embeddings_seq(&self, seq_id: i32) -> Option<Vec<f32>> {
         let ptr = unsafe { ffi::llama_get_embeddings_seq(self.raw.as_ptr(), seq_id) };
         if ptr.is_null() {
@@ -645,12 +764,72 @@ impl LlamaSamplerChain {
     }
 }
 
+/// Safe RAII owner for multimodal bitmap (RGB image or F32 PCM audio).
+pub struct MtmdBitmap {
+    raw: NonNull<ffi::mtmd_bitmap>,
+}
+
+unsafe impl Send for MtmdBitmap {}
+
+impl Drop for MtmdBitmap {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::mtmd_bitmap_free(self.raw.as_ptr());
+        }
+    }
+}
+
+impl MtmdBitmap {
+    pub fn from_rgb(width: u32, height: u32, rgb_bytes: &[u8]) -> Result<Self, LlamaSysError> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| LlamaSysError::InvalidInput("RGB bitmap dimensions overflow".into()))?;
+        if rgb_bytes.len() != expected {
+            return Err(LlamaSysError::InvalidInput(format!(
+                "RGB buffer length {} != expected {}",
+                rgb_bytes.len(),
+                expected
+            )));
+        }
+        let ptr = unsafe { ffi::mtmd_bitmap_init(width, height, rgb_bytes.as_ptr()) };
+        let raw = NonNull::new(ptr)
+            .ok_or_else(|| LlamaSysError::Init("mtmd_bitmap_init returned null".into()))?;
+        Ok(Self { raw })
+    }
+
+    pub fn from_audio_f32(pcm: &[f32]) -> Result<Self, LlamaSysError> {
+        if pcm.is_empty() {
+            return Err(LlamaSysError::InvalidInput("Audio PCM samples cannot be empty".into()));
+        }
+        let ptr = unsafe { ffi::mtmd_bitmap_init_from_audio(pcm.len(), pcm.as_ptr()) };
+        let raw = NonNull::new(ptr)
+            .ok_or_else(|| LlamaSysError::Init("mtmd_bitmap_init_from_audio returned null".into()))?;
+        Ok(Self { raw })
+    }
+}
+
+struct MtmdInputChunks {
+    raw: NonNull<ffi::mtmd_input_chunks>,
+}
+
+impl Drop for MtmdInputChunks {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::mtmd_input_chunks_free(self.raw.as_ptr());
+        }
+    }
+}
+
 /// Safe RAII owner for multimodal projector (`mtmd_context`).
 pub struct MtmdContext {
     raw: NonNull<ffi::mtmd_context>,
-    _model: Arc<LlamaModel>,
+    model: Arc<LlamaModel>,
     _not_sync: PhantomData<*mut ()>,
 }
+
+// Serialized explicitly via Mutex when shared across async tasks.
+unsafe impl Send for MtmdContext {}
 
 impl Drop for MtmdContext {
     fn drop(&mut self) {
@@ -661,6 +840,15 @@ impl Drop for MtmdContext {
 }
 
 impl MtmdContext {
+    pub fn default_marker() -> &'static str {
+        let ptr = unsafe { ffi::mtmd_default_marker() };
+        if ptr.is_null() {
+            "<__media__>"
+        } else {
+            unsafe { CStr::from_ptr(ptr).to_str().unwrap_or("<__media__>") }
+        }
+    }
+
     pub fn load(mmproj_path: &Path, model: Arc<LlamaModel>, n_threads: i32, use_gpu: bool) -> Result<Self, LlamaSysError> {
         let p = mmproj_path.to_str().ok_or_else(|| {
             LlamaSysError::InvalidInput("mmproj path not valid UTF-8".into())
@@ -676,7 +864,7 @@ impl MtmdContext {
         })?;
         Ok(Self {
             raw,
-            _model: model,
+            model,
             _not_sync: PhantomData,
         })
     }
@@ -687,5 +875,94 @@ impl MtmdContext {
 
     pub fn supports_audio(&self) -> bool {
         unsafe { ffi::mtmd_support_audio(self.raw.as_ptr()) }
+    }
+
+    /// Tokenize and encode mixed text + image/audio bitmaps into `ctx`, returning `(next_pos, total_tokens)`.
+    pub fn eval_multimodal_prompt(
+        &mut self,
+        ctx: &mut LlamaContext,
+        prompt_with_markers: &str,
+        bitmaps: &[MtmdBitmap],
+        seq_id: i32,
+    ) -> Result<(i32, u64), LlamaSysError> {
+        let c_prompt = CString::new(prompt_with_markers)
+            .map_err(|_| LlamaSysError::InvalidInput("Prompt contains NUL byte".into()))?;
+        let input_text = ffi::mtmd_input_text {
+            text: c_prompt.as_ptr(),
+            text_len: prompt_with_markers.len(),
+            add_special: false,
+            parse_special: true,
+        };
+        let chunks_ptr = unsafe { ffi::mtmd_input_chunks_init() };
+        let chunks = MtmdInputChunks {
+            raw: NonNull::new(chunks_ptr)
+                .ok_or_else(|| LlamaSysError::Init("mtmd_input_chunks_init failed".into()))?,
+        };
+        let bmp_ptrs: Vec<*const ffi::mtmd_bitmap> =
+            bitmaps.iter().map(|b| b.raw.as_ptr() as *const _).collect();
+        let tok_rc = unsafe {
+            ffi::mtmd_tokenize(
+                self.raw.as_ptr(),
+                chunks.raw.as_ptr(),
+                &input_text,
+                bmp_ptrs.as_ptr(),
+                bmp_ptrs.len(),
+            )
+        };
+        if tok_rc != 0 {
+            return Err(LlamaSysError::Native {
+                code: tok_rc,
+                message: "mtmd_tokenize failed (marker/bitmap mismatch or preprocess error)".into(),
+            });
+        }
+
+        let n_chunks = unsafe { ffi::mtmd_input_chunks_size(chunks.raw.as_ptr()) };
+        let n_embd_inp = self.model.n_embd_inp();
+        let mut pos: i32 = 0;
+        let mut total_tokens: u64 = 0;
+
+        for idx in 0..n_chunks {
+            let chunk = unsafe { ffi::mtmd_input_chunks_get(chunks.raw.as_ptr(), idx) };
+            if chunk.is_null() {
+                continue;
+            }
+            let ctype = unsafe { ffi::mtmd_input_chunk_get_type(chunk) };
+            let n_tok = unsafe { ffi::mtmd_input_chunk_get_n_tokens(chunk) };
+            let n_pos = unsafe { ffi::mtmd_input_chunk_get_n_pos(chunk) };
+            total_tokens += n_tok as u64;
+
+            match ctype {
+                ffi::mtmd_input_chunk_type::Text => {
+                    let mut text_n = 0usize;
+                    let tok_ptr = unsafe { ffi::mtmd_input_chunk_get_tokens_text(chunk, &mut text_n) };
+                    if !tok_ptr.is_null() && text_n > 0 {
+                        let toks = unsafe { std::slice::from_raw_parts(tok_ptr, text_n) };
+                        let is_last = idx + 1 == n_chunks;
+                        ctx.decode_tokens(toks, seq_id, pos, is_last)?;
+                    }
+                }
+                ffi::mtmd_input_chunk_type::Image | ffi::mtmd_input_chunk_type::Audio => {
+                    let enc_rc = unsafe { ffi::mtmd_encode_chunk(self.raw.as_ptr(), chunk) };
+                    if enc_rc != 0 {
+                        return Err(LlamaSysError::Native {
+                            code: enc_rc,
+                            message: "mtmd_encode_chunk failed".into(),
+                        });
+                    }
+                    let emb_ptr = unsafe { ffi::mtmd_get_output_embd(self.raw.as_ptr()) };
+                    if emb_ptr.is_null() {
+                        return Err(LlamaSysError::Init("mtmd_get_output_embd returned null".into()));
+                    }
+                    let emb_slice = unsafe {
+                        std::slice::from_raw_parts(emb_ptr, n_tok * n_embd_inp)
+                    };
+                    let non_causal = unsafe { ffi::mtmd_decode_use_non_causal(self.raw.as_ptr(), chunk) };
+                    ctx.decode_embeddings(emb_slice, n_tok as i32, n_embd_inp, seq_id, pos, non_causal)?;
+                }
+                _ => {}
+            }
+            pos += n_pos;
+        }
+        Ok((pos, total_tokens))
     }
 }

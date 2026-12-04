@@ -432,7 +432,7 @@ struct LoadedLlamaState {
     #[cfg(feature = "inference-llamacpp")]
     model: Arc<cyberfly_llama_sys::LlamaModel>,
     #[cfg(feature = "inference-llamacpp")]
-    mmproj: Option<cyberfly_llama_sys::MtmdContext>,
+    mmproj: Option<Arc<std::sync::Mutex<cyberfly_llama_sys::MtmdContext>>>,
 }
 
 /// Native `llama.cpp` inference backend covering Gemma 4 IT QAT & EmbeddingGemma 2.
@@ -442,7 +442,7 @@ pub struct LlamaCppBackend {
     capabilities: RwLock<ModelCapabilities>,
     hardware: RwLock<HardwareRequirements>,
     state: RwLock<Option<LoadedLlamaState>>,
-    kv_slots: KvSlotAllocator,
+    kv_slots: Arc<KvSlotAllocator>,
     active_requests: AtomicU32,
     total_completed: AtomicU64,
     total_failed: AtomicU64,
@@ -459,7 +459,7 @@ impl LlamaCppBackend {
             capabilities: RwLock::new(capabilities),
             hardware: RwLock::new(hardware),
             state: RwLock::new(None),
-            kv_slots: KvSlotAllocator::new(4),
+            kv_slots: Arc::new(KvSlotAllocator::new(4)),
             active_requests: AtomicU32::new(0),
             total_completed: AtomicU64::new(0),
             total_failed: AtomicU64::new(0),
@@ -530,7 +530,7 @@ impl InferenceBackend for LlamaCppBackend {
                 .map_err(|e| DbError::InternalError(e.to_string()))?;
 
                 let mmproj = if let Some(mm_path) = spec.aux_files.get("mmproj") {
-                    Some(
+                    Some(Arc::new(std::sync::Mutex::new(
                         cyberfly_llama_sys::MtmdContext::load(
                             mm_path,
                             model.clone(),
@@ -538,7 +538,7 @@ impl InferenceBackend for LlamaCppBackend {
                             spec.use_gpu,
                         )
                         .map_err(|e| DbError::InternalError(e.to_string()))?,
-                    )
+                    )))
                 } else {
                     None
                 };
@@ -647,6 +647,51 @@ impl InferenceBackend for LlamaCppBackend {
         request: RuntimeRequest,
     ) -> RuntimeFuture<'a, Result<InferenceStream, DbError>> {
         Box::pin(async move {
+            #[cfg(feature = "inference-llamacpp")]
+            if let InferenceInput::ChatCompletion {
+                messages,
+                sampling,
+                tools,
+                ..
+            } = request.input.clone()
+            {
+                let req_id = request.request_id.clone();
+                let (tx, rx) = mpsc::channel::<Result<StreamChunk, DbError>>(32);
+                let slot = self.kv_slots.acquire().await?;
+                let guard = self.state.read().await;
+                let state = guard.as_ref().ok_or_else(|| {
+                    DbError::NotFound(format!("Model '{}' is not loaded", request.model_id))
+                })?;
+                let model = state.model.clone();
+                let mmproj = state.mmproj.clone();
+                let ctx_len = state.spec.context_length.max(512);
+                let n_threads = state.spec.threads.max(1) as i32;
+                let cancel = request.cancel.clone();
+                drop(guard);
+
+                let kv_slots = Arc::clone(&self.kv_slots);
+                tokio::spawn(async move {
+                    let t0 = std::time::Instant::now();
+                    let _ = run_llama_chat_blocking(
+                        req_id,
+                        model,
+                        mmproj,
+                        messages,
+                        tools,
+                        sampling,
+                        ctx_len,
+                        n_threads,
+                        cancel,
+                        Some(tx),
+                        t0,
+                    )
+                    .await;
+                    kv_slots.release(slot).await;
+                });
+                self.total_completed.fetch_add(1, Ordering::Relaxed);
+                return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)) as InferenceStream);
+            }
+
             let req_id = request.request_id.clone();
             let resp = self.execute(request).await?;
             let text = match resp.output {
@@ -765,9 +810,10 @@ impl LlamaCppBackend {
 
         #[cfg(feature = "inference-llamacpp")]
         {
-            use cyberfly_llama_sys::{ffi, LlamaContext, LlamaSamplerChain};
+            use cyberfly_llama_sys::{ffi, LlamaContext};
 
             let model = state.model.clone();
+            let mmproj = state.mmproj.clone();
             let ctx_len = state.spec.context_length.max(512);
             let n_threads = state.spec.threads.max(1) as i32;
             let cancel = request.cancel.clone();
@@ -779,80 +825,21 @@ impl LlamaCppBackend {
                     tools,
                     ..
                 } => {
-                    let prompt = format_gemma4_prompt(
-                        &messages,
-                        &tools,
-                        sampling.json_object || sampling.json_schema.is_some(),
-                    );
-                    let res = tokio::task::spawn_blocking(move || -> Result<(String, u64, u64, String), DbError> {
-                        let tokens = model
-                            .tokenize(&prompt, false, true)
-                            .map_err(|e| DbError::InternalError(e.to_string()))?;
-                        let prompt_tokens = tokens.len() as u64;
-                        let mut ctx = LlamaContext::new(
-                            model.clone(),
+                    let (raw_text, prompt_tokens, completion_tokens, mut finish_reason) =
+                        run_llama_chat_blocking(
+                            request.request_id.clone(),
+                            model,
+                            mmproj,
+                            messages,
+                            tools,
+                            sampling,
                             ctx_len,
-                            512,
                             n_threads,
-                            false,
-                            ffi::llama_pooling_type::Unspecified,
-                            1,
+                            cancel,
+                            None,
+                            start,
                         )
-                        .map_err(|e| DbError::InternalError(e.to_string()))?;
-                        let mut sampler = LlamaSamplerChain::build(
-                            sampling.temperature,
-                            sampling.top_k,
-                            sampling.top_p,
-                            sampling.seed.map(|s| s as u32),
-                        )
-                        .map_err(|e| DbError::InternalError(e.to_string()))?;
-
-                        ctx.decode_tokens(&tokens, 0, 0, true)
-                            .map_err(|e| DbError::InternalError(e.to_string()))?;
-
-                        let mut generated = Vec::new();
-                        let mut pos = tokens.len() as i32;
-                        let mut completion_tokens = 0u64;
-                        let mut finish_reason = "length".to_string();
-
-                        for _ in 0..sampling.max_tokens {
-                            if cancel.is_cancelled() {
-                                finish_reason = "cancelled".to_string();
-                                break;
-                            }
-                            let tok = sampler.sample_last(&mut ctx);
-                            if model.is_eog(tok) {
-                                finish_reason = "stop".to_string();
-                                break;
-                            }
-                            let piece = model
-                                .token_to_piece(tok, false)
-                                .map_err(|e| DbError::InternalError(e.to_string()))?;
-                            generated.extend_from_slice(&piece);
-                            completion_tokens += 1;
-
-                            let text_so_far = String::from_utf8_lossy(&generated);
-                            if sampling.stop_sequences.iter().any(|s| text_so_far.ends_with(s)) {
-                                finish_reason = "stop".to_string();
-                                break;
-                            }
-
-                            ctx.decode_tokens(&[tok], 0, pos, true)
-                                .map_err(|e| DbError::InternalError(e.to_string()))?;
-                            pos += 1;
-                        }
-
-                        Ok((
-                            String::from_utf8_lossy(&generated).into_owned(),
-                            prompt_tokens,
-                            completion_tokens,
-                            finish_reason,
-                        ))
-                    })
-                    .await
-                    .map_err(|e| DbError::InternalError(format!("llama worker join error: {}", e)))??;
-
-                    let (raw_text, prompt_tokens, completion_tokens, mut finish_reason) = res;
+                        .await?;
                     let (clean_text, tool_calls) = parse_tool_calls(&raw_text);
                     if !tool_calls.is_empty() {
                         finish_reason = "tool_calls".to_string();
@@ -951,6 +938,202 @@ impl LlamaCppBackend {
             }
         }
     }
+}
+
+#[cfg(feature = "inference-llamacpp")]
+#[allow(clippy::too_many_arguments)]
+async fn run_llama_chat_blocking(
+    request_id: String,
+    model: Arc<cyberfly_llama_sys::LlamaModel>,
+    mmproj: Option<Arc<std::sync::Mutex<cyberfly_llama_sys::MtmdContext>>>,
+    messages: Vec<ChatMessage>,
+    tools: Vec<ToolDefinition>,
+    sampling: SamplingParams,
+    ctx_len: u32,
+    n_threads: i32,
+    cancel: crate::inference_runtime::CancellationHandle,
+    stream_tx: Option<mpsc::Sender<Result<StreamChunk, DbError>>>,
+    start: std::time::Instant,
+) -> Result<(String, u64, u64, String), DbError> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use cyberfly_llama_sys::{ffi, LlamaContext, LlamaSamplerChain, MtmdBitmap, MtmdContext};
+
+    let prompt = format_gemma4_prompt(
+        &messages,
+        &tools,
+        sampling.json_object || sampling.json_schema.is_some(),
+    );
+
+    tokio::task::spawn_blocking(move || -> Result<(String, u64, u64, String), DbError> {
+        let mut ctx = LlamaContext::new(
+            model.clone(),
+            ctx_len,
+            512,
+            n_threads,
+            false,
+            ffi::llama_pooling_type::Unspecified,
+            1,
+        )
+        .map_err(|e| DbError::InternalError(e.to_string()))?;
+        let mut sampler = LlamaSamplerChain::build(
+            sampling.temperature,
+            sampling.top_k,
+            sampling.top_p,
+            sampling.seed.map(|s| s as u32),
+        )
+        .map_err(|e| DbError::InternalError(e.to_string()))?;
+
+        // Collect any multimodal bitmaps if media parts were supplied alongside `mmproj`
+        let mut bitmaps: Vec<MtmdBitmap> = Vec::new();
+        for msg in &messages {
+            for part in &msg.parts {
+                match part {
+                    ContentPart::ImageBase64 { data_base64, .. } => {
+                        let bytes = BASE64
+                            .decode(data_base64.trim())
+                            .map_err(|e| DbError::InvalidData(format!("Invalid base64 image: {}", e)))?;
+                        let img = image::load_from_memory(&bytes)
+                            .map_err(|e| DbError::InvalidData(format!("Image decode failed: {}", e)))?
+                            .to_rgb8();
+                        bitmaps.push(
+                            MtmdBitmap::from_rgb(img.width(), img.height(), img.as_raw())
+                                .map_err(|e| DbError::InternalError(e.to_string()))?,
+                        );
+                    }
+                    ContentPart::AudioBase64 { data_base64, .. } => {
+                        let bytes = BASE64
+                            .decode(data_base64.trim())
+                            .map_err(|e| DbError::InvalidData(format!("Invalid base64 audio: {}", e)))?;
+                        let mut cursor = std::io::Cursor::new(&bytes);
+                        let mut reader = hound::WavReader::new(&mut cursor)
+                            .map_err(|e| DbError::InvalidData(format!("WAV audio decode failed: {}", e)))?;
+                        let spec = reader.spec();
+                        let pcm: Vec<f32> = match spec.sample_format {
+                            hound::SampleFormat::Float => reader
+                                .samples::<f32>()
+                                .filter_map(Result::ok)
+                                .collect(),
+                            hound::SampleFormat::Int => {
+                                let scale = ((1i64 << (spec.bits_per_sample.saturating_sub(1))) as f32).max(1.0);
+                                reader
+                                    .samples::<i32>()
+                                    .filter_map(Result::ok)
+                                    .map(|s| s as f32 / scale)
+                                    .collect()
+                            }
+                        };
+                        bitmaps.push(
+                            MtmdBitmap::from_audio_f32(&pcm)
+                                .map_err(|e| DbError::InternalError(e.to_string()))?,
+                        );
+                    }
+                    ContentPart::Text { .. } => {}
+                }
+            }
+        }
+
+        let (mut pos, prompt_tokens) = if !bitmaps.is_empty() {
+            let mm_arc = mmproj.as_ref().ok_or_else(|| {
+                DbError::ConfigError("Multimodal inputs supplied without loaded `mmproj` asset".into())
+            })?;
+            let marker = MtmdContext::default_marker();
+            let mm_prompt = prompt
+                .replace("<|image|>", marker)
+                .replace("<|audio|>", marker);
+            let mut mm_guard = mm_arc
+                .lock()
+                .map_err(|_| DbError::InternalError("mtmd mutex poisoned".into()))?;
+            mm_guard
+                .eval_multimodal_prompt(&mut ctx, &mm_prompt, &bitmaps, 0)
+                .map_err(|e| DbError::InternalError(e.to_string()))?
+        } else {
+            let tokens = model
+                .tokenize(&prompt, false, true)
+                .map_err(|e| DbError::InternalError(e.to_string()))?;
+            let n_tok = tokens.len() as u64;
+            ctx.decode_tokens(&tokens, 0, 0, true)
+                .map_err(|e| DbError::InternalError(e.to_string()))?;
+            (tokens.len() as i32, n_tok)
+        };
+
+        let mut generated = Vec::new();
+        let mut emitted_len = 0usize;
+        let mut chunk_idx = 0u64;
+        let mut completion_tokens = 0u64;
+        let mut finish_reason = "length".to_string();
+
+        for _ in 0..sampling.max_tokens {
+            if cancel.is_cancelled() {
+                finish_reason = "cancelled".to_string();
+                break;
+            }
+            let tok = sampler.sample_last(&mut ctx);
+            if model.is_eog(tok) {
+                finish_reason = "stop".to_string();
+                break;
+            }
+            let piece = model
+                .token_to_piece(tok, false)
+                .map_err(|e| DbError::InternalError(e.to_string()))?;
+            generated.extend_from_slice(&piece);
+            completion_tokens += 1;
+
+            if let Some(ref tx) = stream_tx {
+                // Flush valid UTF-8 prefix incrementally as each token arrives
+                if let Ok(valid_str) = std::str::from_utf8(&generated[emitted_len..]) {
+                    if !valid_str.is_empty() {
+                        let _ = tx.blocking_send(Ok(StreamChunk {
+                            request_id: request_id.clone(),
+                            index: chunk_idx,
+                            text_delta: Some(valid_str.to_string()),
+                            audio_pcm_bytes: None,
+                            finish_reason: None,
+                            accounting: None,
+                        }));
+                        emitted_len = generated.len();
+                        chunk_idx += 1;
+                    }
+                }
+            }
+
+            let text_so_far = String::from_utf8_lossy(&generated);
+            if sampling.stop_sequences.iter().any(|s| text_so_far.ends_with(s)) {
+                finish_reason = "stop".to_string();
+                break;
+            }
+
+            ctx.decode_tokens(&[tok], 0, pos, true)
+                .map_err(|e| DbError::InternalError(e.to_string()))?;
+            pos += 1;
+        }
+
+        if let Some(ref tx) = stream_tx {
+            let tail = String::from_utf8_lossy(&generated[emitted_len..]).into_owned();
+            let _ = tx.blocking_send(Ok(StreamChunk {
+                request_id,
+                index: chunk_idx,
+                text_delta: if tail.is_empty() { None } else { Some(tail) },
+                audio_pcm_bytes: None,
+                finish_reason: Some(finish_reason.clone()),
+                accounting: Some(TokenAccounting {
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens: prompt_tokens + completion_tokens,
+                    compute_latency_ms: start.elapsed().as_millis() as u64,
+                    ..Default::default()
+                }),
+            }));
+        }
+
+        Ok((
+            String::from_utf8_lossy(&generated).into_owned(),
+            prompt_tokens,
+            completion_tokens,
+            finish_reason,
+        ))
+    })
+    .await
+    .map_err(|e| DbError::InternalError(format!("llama worker join error: {}", e)))?
 }
 
 #[cfg(test)]

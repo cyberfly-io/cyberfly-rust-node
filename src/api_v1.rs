@@ -18,8 +18,8 @@
 
 use crate::compute::{ComputeVmManager, VmLaunchRequest};
 use crate::distributed_scheduler::{
-    call_remote_compute_unary, ComputeRpcRequest, ComputeRpcResponse, DistributedScheduler,
-    LeaseAdmissionController, SchedulingRequirements,
+    call_remote_compute_stream, call_remote_compute_unary, ComputeRpcRequest, ComputeRpcResponse,
+    DistributedScheduler, LeaseAdmissionController, SchedulingRequirements,
 };
 use crate::error::DbError;
 use crate::hardware::HardwareProfile;
@@ -254,6 +254,72 @@ async fn execute_local_or_remote(
 
     Err(DbError::NotFound(format!(
         "Model '{}' is not loaded locally and no remote peer served it",
+        model_id
+    )))
+}
+
+async fn execute_local_or_remote_stream(
+    state: &ApiV1State,
+    model_id: &str,
+    request_id: &str,
+    input: InferenceInput,
+    family: ModelFamily,
+    require_multimodal: bool,
+    cancel: CancellationHandle,
+) -> Result<(crate::inference_runtime::InferenceStream, String), DbError> {
+    if state.runtime.get_backend(model_id).await.is_some() {
+        let req = RuntimeRequest {
+            request_id: request_id.to_string(),
+            model_id: model_id.to_string(),
+            input,
+            cancel,
+        };
+        let s = state.runtime.execute_stream(req).await?;
+        return Ok((s, state.local_node_id.clone()));
+    }
+
+    if state.allow_remote_routing {
+        if let Some(ref endpoint) = state.endpoint {
+            let candidates = state.scheduler.rank_candidates(
+                &SchedulingRequirements {
+                    model_id: Some(model_id.to_string()),
+                    family: Some(family),
+                    require_streaming: true,
+                    require_multimodal,
+                    ..Default::default()
+                },
+                now_ms(),
+            );
+            for cand in candidates {
+                if cand.node_id == state.local_node_id {
+                    continue;
+                }
+                if let Ok(peer_id) = cand.node_id.parse::<iroh::EndpointId>() {
+                    match call_remote_compute_stream(
+                        endpoint,
+                        peer_id,
+                        &ComputeRpcRequest::ExecuteInference {
+                            request_id: request_id.to_string(),
+                            model_id: model_id.to_string(),
+                            input: input.clone(),
+                            stream: true,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(s) => return Ok((s, cand.node_id)),
+                        Err(e) => {
+                            tracing::warn!(peer = %cand.node_id, error = %e, "Remote peer failed pre-commit streaming inference; failing over");
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(DbError::NotFound(format!(
+        "Model '{}' is not loaded locally and no remote streaming peer served it",
         model_id
     )))
 }
@@ -606,20 +672,20 @@ async fn chat_completions_handler(
 
     if is_stream {
         let model_id = req.model.clone();
-        let runtime_req = RuntimeRequest {
-            request_id: req_id.clone(),
-            model_id: model_id.clone(),
+        let (stream, worker_node_id) = execute_local_or_remote_stream(
+            &state,
+            &model_id,
+            &req_id,
             input,
-            cancel: cancel.clone(),
-        };
-        let stream = state
-            .runtime
-            .execute_stream(runtime_req)
-            .await
-            .map_err(|e| {
-                crate::metrics::RUNTIME_REQUESTS_FAILED.inc();
-                map_db_error(e)
-            })?;
+            ModelFamily::Llm,
+            has_mm,
+            cancel.clone(),
+        )
+        .await
+        .map_err(|e| {
+            crate::metrics::RUNTIME_REQUESTS_FAILED.inc();
+            map_db_error(e)
+        })?;
 
         let drop_guard = CancelOnDrop {
             runtime: Arc::clone(&state.runtime),
@@ -643,7 +709,7 @@ async fn chat_completions_handler(
                                 request_id: req_id.clone(),
                                 lease_id: None,
                                 tenant_id: tenant_id.clone(),
-                                worker_node_id: state_clone.local_node_id.clone(),
+                                worker_node_id: worker_node_id.clone(),
                                 model_id: Some(model_id.clone()),
                                 service_kind: MeteredServiceKind::Llm,
                                 prompt_tokens: acc.prompt_tokens,
@@ -1288,11 +1354,27 @@ async fn audio_speech_handler(
     if let Ok(v) = HeaderValue::from_str(&req_id) {
         hdrs.insert("x-cyberfly-request-id", v);
     }
-    if let Ok(v) = HeaderValue::from_str(&normalized_text) {
+    let ascii_norm = percent_encode_non_ascii_header(&normalized_text);
+    if let Ok(v) = HeaderValue::from_str(&ascii_norm) {
         hdrs.insert("x-cyberfly-normalized-text", v);
     }
 
     Ok(response)
+}
+
+fn percent_encode_non_ascii_header(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.as_bytes() {
+        if (0x20..=0x7E).contains(b) {
+            out.push(*b as char);
+        } else if *b == b'\n' || *b == b'\r' || *b == b'\t' {
+            out.push(' ');
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{:02X}", b);
+        }
+    }
+    out
 }
 
 // -----------------------------------------------------------------------------

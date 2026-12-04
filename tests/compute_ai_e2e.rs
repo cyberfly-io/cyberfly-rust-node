@@ -15,27 +15,27 @@ use cyberfly_rust_node::hardware::HardwareProfile;
 use cyberfly_rust_node::inference_runtime::llama_backend::{
     l2_normalize_and_truncate, mean_pool_embeddings, parse_tool_calls,
 };
-use cyberfly_rust_node::inference_runtime::mithi_tts::evaluation_dataset_examples;
 use cyberfly_rust_node::inference_runtime::ncnn_ocr::{
     ctc_greedy_decode, extract_db_boxes, fix_arabic_visual_order, perspective_crop_quad,
-    sort_lines_reading_order, DbPostProcessConfig, OcrTextLine, Point2f,
+    sort_lines_reading_order, OcrPipelineConfig, OcrTextLine, Point2f,
 };
 use cyberfly_rust_node::inference_runtime::tts_normalize::{
-    encode_audio_bytes, normalize_cod_mixed_text, segment_cod_mixed_scripts,
+    encode_audio_bytes, listening_eval_dataset, normalize_cod_mixed_text,
+    segment_cod_mixed_scripts,
 };
 use cyberfly_rust_node::inference_runtime::{
-    AudioOutputFormat, BackendHealth, BackendHealthState, BackendKind, CancellationHandle,
-    HardwareRequirements, InferenceBackend, InferenceInput, InferenceOutput,
-    InferenceRuntimeManager, InferenceStream, ModelCapabilities, ModelFamily, ModelLoadSpec,
-    RuntimeFuture, RuntimeRequest, RuntimeResponse, StreamChunk, TokenAccounting,
+    bootstrap_installed_backends, BackendHealth, BackendHealthState, BackendKind, HardwareRequirements,
+    InferenceBackend, InferenceInput, InferenceOutput, InferenceRuntimeManager, InferenceStream,
+    ModelCapabilities, ModelFamily, ModelLoadSpec, RuntimeFuture, RuntimeRequest, RuntimeResponse,
+    StreamChunk, TokenAccounting,
 };
+use cyberfly_rust_node::config::Config;
 use cyberfly_rust_node::metering::MeteringLedger;
 use cyberfly_rust_node::model_registry::ModelRegistry;
 use cyberfly_rust_node::security::{AuditLogger, TenantRateLimiter};
 use ed25519_dalek::SigningKey;
 use futures::stream;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -180,7 +180,7 @@ impl InferenceBackend for TestRuntimeBackend {
                         .into_iter()
                         .map(|_| {
                             let pooled = mean_pool_embeddings(&[3.0, 4.0, 0.0, 1.0, 2.0, 0.0], 3).unwrap();
-                            l2_normalize_and_truncate(pooled, dimensions.map(|d| d as usize)).unwrap()
+                            l2_normalize_and_truncate(pooled, dimensions).unwrap()
                         })
                         .collect::<Vec<_>>();
                     let dim = vecs.first().map(|v| v.len() as u32).unwrap_or(0);
@@ -537,7 +537,8 @@ async fn test_http_v1_end_to_end_chat_sse_embeddings_ocr_tts_auth_metering() {
         .to_str()
         .unwrap()
         .to_string();
-    assert!(norm_hdr.contains("rupees"));
+    assert!(norm_hdr.contains("one thousand two hundred fifty"));
+    assert!(norm_hdr.contains("%E0%AE%B0%E0%AF%82")); // percent-encoded Tamil 'ரூ...'
     let wav_bytes = tts_resp.bytes().await.unwrap();
     assert!(wav_bytes.starts_with(b"RIFF"));
 
@@ -601,13 +602,13 @@ async fn test_rate_limiter_returns_429_via_http() {
 
 #[test]
 fn test_mithi_indic_cod_mixed_evaluation_dataset_coverage() {
-    let examples = evaluation_dataset_examples();
+    let examples = listening_eval_dataset();
     assert!(examples.len() >= 10);
-    for (lang, sample) in examples {
-        let norm = normalize_cod_mixed_text(sample, lang);
-        assert!(!norm.trim().is_empty(), "Normalized text empty for {}", lang);
-        let segs = segment_cod_mixed_scripts(&norm, lang);
-        assert!(!segs.is_empty(), "No script segments produced for {}", lang);
+    for sample in examples {
+        let norm = normalize_cod_mixed_text(sample.input_text, sample.lang);
+        assert!(!norm.trim().is_empty(), "Normalized text empty for {}", sample.id);
+        let segs = segment_cod_mixed_scripts(&norm, sample.lang);
+        assert!(!segs.is_empty(), "No script segments produced for {}", sample.id);
     }
 }
 
@@ -622,14 +623,24 @@ fn test_ppocr_geometry_ctc_and_reading_order_pipeline() {
             prob[y * w + x] = 0.95;
         }
     }
-    let boxes = extract_db_boxes(&prob, w, h, w as u32, h as u32, &DbPostProcessConfig::default());
+    let boxes = extract_db_boxes(
+        &prob,
+        w,
+        h,
+        w as u32,
+        h as u32,
+        1.0,
+        1.0,
+        &OcrPipelineConfig::default(),
+    );
     assert_eq!(boxes.len(), 1);
     let src = image::RgbImage::from_pixel(16, 16, image::Rgb([255, 255, 255]));
     let crop = perspective_crop_quad(&src, &boxes[0].0);
     assert!(crop.width() >= 1 && crop.height() >= 1);
 
-    // CTC decode test: ["_", "C", "y", "y", "_", "b", "e", "r"] with dict ["C","y","b","e","r"]
+    // CTC decode test: ["_", "C", "y", "y", "_", "b", "e", "r"] with blank index 0 + dict
     let dict = vec![
+        "#".to_string(),
         "C".to_string(),
         "y".to_string(),
         "b".to_string(),
@@ -774,4 +785,15 @@ async fn test_quic_compute_rpc_framing_and_multinode_scheduler_failover() {
         request_id: "x".into(),
         accepted: true,
     };
+}
+
+#[tokio::test]
+async fn test_bootstrap_installed_backends_skips_uninstalled_gracefully() {
+    let dir = tempfile::tempdir().unwrap();
+    let sled_db = sled::open(dir.path().join("sled")).unwrap();
+    let reg = ModelRegistry::open(sled_db, dir.path().join("models"), 1_000_000_000, vec![]).unwrap();
+    let rt = InferenceRuntimeManager::new();
+    let cfg = Config::load().unwrap();
+    let count = bootstrap_installed_backends(&reg, &rt, &cfg).await;
+    assert_eq!(count, 0);
 }
