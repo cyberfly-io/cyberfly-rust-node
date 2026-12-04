@@ -64,7 +64,7 @@ CyberFly extends the existing Rust node (`cyberfly-rust-node`) in place without 
 
 ## 4. P2P Inference & Scheduling Protocol
 
-- **Backward-Compatible Discovery (`cyberfly-discovery-v2-postcard!!`)**: Preserves the exact `DiscoveryNode` & `NodeCapabilities` wire format shared with `mobile-node` (`mobile-node/rust/src/discovery.rs`).
+- **Backward-Compatible Discovery (`cyberfly-discovery-v2-postcard!!`)**: Preserves the exact `DiscoveryNode` & `NodeCapabilities` wire format shared with `cyberfly-waft` (`cyberfly-waft/crates/cyberfly-node/src/discovery.rs`).
 - **Compute & AI Capability Topic (`cyberfly-compute-ads-v1-0000000!`)**: Dedicated `iroh-gossip` topic carrying postcard-encoded `SignedAdvertisement` envelopes (`src/distributed_scheduler.rs`).
 - **Signed Capability Advertisements (`NodeAdvertisement`)**: Broadcast every 15s (TTL 45s) bound to `EndpointId::from_bytes(&publisher_pubkey)`, with persistent anti-replay `sequence_no` tracking (`with_state_db`) and `[now - ttl, now + 300s]` timestamp bounds.
 - **Atomic Leases (`LeaseAdmissionController`)**: Validates RAM & slot headroom under mutex, issues Ed25519-signed `ExecutionLease` objects, reaps expired leases every 15s, and rolls back failed launches.

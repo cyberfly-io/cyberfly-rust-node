@@ -34,5 +34,6 @@ See [cyberfly.toml.example](../cyberfly.toml.example) and ready-to-use role prof
 - `inference`: Gemma 4 / EmbeddingGemma 2 / PP-OCR / Mithi / Supertonic workers. Reserve RAM via `resources.reserved_system_ram_bytes` plus KV-cache headroom (`gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf` ~4.22 GB + optional `mmproj` ~0.99 GB).
 - `compute`: Bare-metal Linux host with `/dev/kvm`, pinned Firecracker/Jailer (`./scripts/setup-firecracker-host.sh`), and SHA-256 image catalog.
 - `hybrid`: Combined gateway and worker roles.
+- **Mobile & Edge App (`cyberfly-waft`)**: Replaces the retired Flutter `mobile-node` app with a unified pure-Rust cross-platform client (`cyberfly-io/cyberfly-waft`, Waft 0.18.2 + `iroh 1.6`), implementing opt-in LiteRT-LM safety gating (`crates/cyberfly-node/src/inference.rs`).
 
 Expose UDP/QUIC port `31001` (`iroh-blobs`, `iroh-gossip`, `/cyberfly/compute/1`) and front HTTP `31003` with TLS + `security.require_auth = true`.
