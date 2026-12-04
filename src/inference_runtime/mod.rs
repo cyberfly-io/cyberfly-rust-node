@@ -45,6 +45,7 @@ pub enum BackendKind {
     MithiOnnx,
     SupertonicOnnx,
     GenericOnnx,
+    LiteRtLm,
 }
 
 /// Model & backend functional capabilities exposed to scheduler and HTTP routers.
@@ -500,7 +501,7 @@ pub async fn bootstrap_installed_backends(
     runtime: &InferenceRuntimeManager,
     config: &crate::config::Config,
 ) -> usize {
-    if !config.inference.enabled {
+    if !config.inference.enabled || config.node.role == crate::config::NodeRole::Storage {
         return 0;
     }
     let Ok(manifests) = registry.list_manifests() else {
@@ -526,7 +527,7 @@ pub async fn bootstrap_installed_backends(
         let mut aux_files = HashMap::new();
         for asset in &manifest.files {
             let p = installed.install_dir.join(&asset.relative_path);
-            if asset.role == "weights" || asset.role == "det" {
+            if asset.role == "weights" || asset.role == "det" || asset.role == "det_param" {
                 if primary_file == installed.install_dir && p.exists() {
                     primary_file = p.clone();
                 }
@@ -598,7 +599,12 @@ pub async fn bootstrap_installed_backends(
             match eng.load_model(spec).await {
                 Ok(()) => {
                     let _ = eng.warmup().await;
-                    runtime.register_backend(manifest.model_id.clone(), eng).await;
+                    runtime.register_backend(manifest.model_id.clone(), Arc::clone(&eng)).await;
+                    if manifest.model_id == "pp-ocrv5" {
+                        runtime
+                            .register_backend("pp-ocrv5-6-ncnn".to_string(), Arc::clone(&eng))
+                            .await;
+                    }
                     loaded_count += 1;
                     tracing::info!(model_id = %manifest.model_id, "Registered verified local inference backend");
                 }

@@ -39,7 +39,7 @@ Live end-to-end model and hypervisor benchmarks require external native toolchai
 | :--- | :--- | :--- | :--- |
 | `llama.cpp` GGUF / `mtmd` Decode & Stream (`tokens/s`, TTFT) | **BLOCKED** | Missing `cmake`, `libclang.dll`, compiled `llama`/`mtmd` C++ libraries, and downloaded `.gguf` / projector weights | `cargo run --release --features inference-llamacpp --example ...` (see [`NATIVE_RUNTIME_BUILD.md`](./NATIVE_RUNTIME_BUILD.md)) |
 | `ncnn-rust` PP-OCRv5/v6 End-to-End Image OCR (`ms/image`) | **BLOCKED** | Missing `NCNN_INSTALL_DIR`, `libclang`, and PP-OCR `.param`/`.bin` weight files | `cargo run --release --features inference-ncnn ...` |
-| ONNX TTS (`MithiOnnxEngine`, `SupertonicOnnxEngine`) Live RTF / Audio Synthesis | **SKIPPED** | `inference-onnx` builds cleanly, but acoustic/vocoder `.onnx` weight files are not downloaded on host | Download `mithi-tts` / `supertonic-2` registry artifacts to model store and run `/v1/audio/speech` |
+| ONNX TTS (`MithiOnnxEngine`, `SupertonicOnnxEngine`) Live RTF / Audio Synthesis | **SKIPPED** | `inference-onnx` builds cleanly, but acoustic/vocoder `.onnx` weight files are not downloaded on host | Download `mithi-tiny` / `supertonic-3` registry artifacts to model store and run `/v1/audio/speech` |
 | Firecracker MicroVM Boot & Snapshot Restore (`compute-firecracker`) | **BLOCKED** | Windows host (`kvm=false`); requires Linux with `/dev/kvm`, `firecracker`, and `jailer` binaries | Deploy on KVM-enabled Linux node with `--features compute-firecracker` |
 
 ## 4. Reproducing These Benchmarks

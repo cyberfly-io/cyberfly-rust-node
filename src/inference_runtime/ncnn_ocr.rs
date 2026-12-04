@@ -110,7 +110,7 @@ pub fn resolve_ocr_model_spec(language: &str, profile: &str) -> Result<OcrModelS
                 is_rtl_script: matches!(lang.as_str(), "ar" | "fa" | "ur"),
             });
         }
-        "v5" | "" => {}
+        "v5" | "mobile" | "" => {}
         other => {
             return Err(DbError::InvalidData(format!(
                 "Unknown OCR profile '{}'; supported: v5, v6_tiny, v6_small, v6_medium",

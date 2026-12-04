@@ -113,32 +113,84 @@ pub fn encode_unicode_indices(text: &str, indexer: &[i64]) -> Vec<i64> {
         .collect()
 }
 
-/// Split long input into chunks under `max_len` preserving sentence/clause boundaries.
+/// Split long input into chunks under `max_len` characters preserving sentence/clause boundaries.
 pub fn chunk_supertonic_text(text: &str, max_len: usize) -> Vec<String> {
     let trimmed = text.trim();
-    if trimmed.len() <= max_len {
+    let max_chars = max_len.max(1);
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.chars().count() <= max_chars {
         return vec![trimmed.to_string()];
     }
     let mut chunks = Vec::new();
     let mut cur = String::new();
+    let mut cur_chars = 0usize;
     for sentence in trimmed.split_inclusive(['.', '!', '?', '\n']) {
         let s = sentence.trim();
         if s.is_empty() {
             continue;
         }
-        if !cur.is_empty() && cur.len() + s.len() + 1 > max_len {
+        let s_chars = s.chars().count();
+        if !cur.is_empty() && cur_chars + s_chars + 1 > max_chars {
             chunks.push(cur.trim().to_string());
             cur.clear();
+            cur_chars = 0;
+        }
+        if s_chars > max_chars {
+            if !cur.is_empty() {
+                chunks.push(cur.trim().to_string());
+                cur.clear();
+                cur_chars = 0;
+            }
+            let mut sub = String::new();
+            let mut sub_chars = 0usize;
+            for ch in s.chars() {
+                sub.push(ch);
+                sub_chars += 1;
+                if sub_chars >= max_chars {
+                    chunks.push(sub.trim().to_string());
+                    sub.clear();
+                    sub_chars = 0;
+                }
+            }
+            if !sub.trim().is_empty() {
+                cur = sub;
+                cur_chars = sub_chars;
+            }
+            continue;
         }
         if !cur.is_empty() {
             cur.push(' ');
+            cur_chars += 1;
         }
         cur.push_str(s);
+        cur_chars += s_chars;
     }
     if !cur.trim().is_empty() {
         chunks.push(cur.trim().to_string());
     }
     chunks
+}
+
+fn resolve_supertonic_asset(dir: &Path, filename: &str) -> std::path::PathBuf {
+    let onnx_nested = dir.join("onnx").join(filename);
+    if onnx_nested.is_file() {
+        return onnx_nested;
+    }
+    let root_path = dir.join(filename);
+    if root_path.is_file() {
+        return root_path;
+    }
+    onnx_nested
+}
+
+fn resolve_supertonic_voice_path(dir: &Path, voice_name: &str) -> std::path::PathBuf {
+    let style_nested = dir.join("voice_styles").join(format!("{}.json", voice_name));
+    if style_nested.is_file() {
+        return style_nested;
+    }
+    dir.join(format!("{}.json", voice_name))
 }
 
 #[cfg(feature = "inference-onnx")]
@@ -213,18 +265,20 @@ impl InferenceBackend for SupertonicOnnxEngine {
                     .to_path_buf()
             };
 
+            let cfg_path = resolve_supertonic_asset(&dir, "tts.json");
+            let indexer_path = resolve_supertonic_asset(&dir, "unicode_indexer.json");
             let cfg: SupertonicConfigJson =
-                serde_json::from_str(&tokio::fs::read_to_string(dir.join("tts.json")).await?)?;
-            let indexer: Vec<i64> = serde_json::from_str(
-                &tokio::fs::read_to_string(dir.join("unicode_indexer.json")).await?,
-            )?;
+                serde_json::from_str(&tokio::fs::read_to_string(&cfg_path).await?)?;
+            let indexer: Vec<i64> =
+                serde_json::from_str(&tokio::fs::read_to_string(&indexer_path).await?)?;
 
             #[cfg(feature = "inference-onnx")]
             {
                 use ort::session::Session;
                 let build_sess = |f: &str| -> Result<Session, DbError> {
+                    let asset_path = resolve_supertonic_asset(&dir, f);
                     Session::builder()
-                        .and_then(|b| b.commit_from_file(dir.join(f)))
+                        .and_then(|b| b.commit_from_file(&asset_path))
                         .map_err(|e| DbError::InternalError(format!("ORT load '{}' failed: {}", f, e)))
                 };
                 let dp_ort = build_sess("duration_predictor.onnx")?;
@@ -322,7 +376,12 @@ impl InferenceBackend for SupertonicOnnxEngine {
                     }
                 };
 
-                let lang = if language.is_empty() { "en".to_string() } else { language.to_ascii_lowercase() };
+                let trimmed_lang = language.trim();
+                let lang = if trimmed_lang.is_empty() || trimmed_lang.eq_ignore_ascii_case("auto") {
+                    "en".to_string()
+                } else {
+                    trimmed_lang.to_ascii_lowercase()
+                };
                 let max_len = if lang == "ko" || lang == "ja" { 120 } else { 300 };
                 let chunks = chunk_supertonic_text(&text, max_len);
 
@@ -347,7 +406,7 @@ impl InferenceBackend for SupertonicOnnxEngine {
                     } else {
                         "M1".to_string()
                     };
-                    let voice_path = sess.model_dir.join(format!("{}.json", voice_name));
+                    let voice_path = resolve_supertonic_voice_path(&sess.model_dir, &voice_name);
                     let voice_json: VoiceStyleJson =
                         serde_json::from_str(&std::fs::read_to_string(&voice_path)?)?;
 
@@ -436,10 +495,12 @@ impl InferenceBackend for SupertonicOnnxEngine {
                             .map_err(|e| DbError::InternalError(e.to_string()))?
                         };
 
-                        let chunk_size = (sess.cfg.ae.base_chunk_size * sess.cfg.ttl.chunk_compress_factor) as usize;
-                        let wav_len = (dur * sample_rate as f32) as usize;
-                        let latent_len = (wav_len + chunk_size - 1) / chunk_size.max(1);
-                        let latent_dim = (sess.cfg.ttl.latent_dim * sess.cfg.ttl.chunk_compress_factor) as usize;
+                        let base_chunk = sess.cfg.ae.base_chunk_size.max(1) as usize;
+                        let compress = sess.cfg.ttl.chunk_compress_factor.max(1) as usize;
+                        let chunk_size = base_chunk.saturating_mul(compress).max(1);
+                        let wav_len = (dur * sample_rate as f32).max(1.0) as usize;
+                        let latent_len = wav_len.saturating_add(chunk_size - 1) / chunk_size;
+                        let latent_dim = (sess.cfg.ttl.latent_dim.max(1) as usize).saturating_mul(compress);
 
                         // Box-Muller normal noise latent + all-ones mask
                         let mut xt = ndarray::Array3::<f32>::zeros((1, latent_dim, latent_len));
