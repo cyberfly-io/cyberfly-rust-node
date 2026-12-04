@@ -1,0 +1,35 @@
+[node]
+name = "cyberfly-llm-worker-1"
+region = "auto"
+role = "inference"
+data_dir = "/opt/cyberfly-dev/data/llm-worker"
+
+[resources]
+reserved_system_ram_bytes = 2147483648
+max_disk_bytes = 68719476736
+max_concurrent_inference = 2
+operation_timeout_secs = 180
+
+[inference]
+enabled = true
+worker_isolation = true
+max_worker_restarts = 5
+request_queue_depth = 32
+
+[inference.llama]
+enabled = true
+default_chat_model = "gemma-4-e4b-it"
+default_embedding_model = "embeddinggemma-2"
+context_length = 8192
+n_batch = 512
+threads = 6
+enable_mmproj = true
+
+[inference.ocr]
+enabled = false
+
+[inference.tts]
+enabled = false
+
+[compute]
+enabled = false

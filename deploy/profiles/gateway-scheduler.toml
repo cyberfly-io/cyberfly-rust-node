@@ -1,0 +1,23 @@
+[node]
+name = "cyberfly-gateway-1"
+region = "auto"
+role = "hybrid"
+data_dir = "/opt/cyberfly-dev/data/gateway"
+
+[resources]
+reserved_system_ram_bytes = 1073741824
+max_concurrent_inference = 0
+max_concurrent_vms = 0
+operation_timeout_secs = 120
+
+[inference]
+enabled = false
+
+[compute]
+enabled = false
+
+[security]
+require_auth = true
+rate_limit_rpm = 240
+max_tokens_per_minute = 500000
+audit_log_enabled = true

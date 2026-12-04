@@ -1,22 +1,30 @@
+mod api_v1;
+mod compute;
 mod config;
 mod crdt;
 mod crypto;
+mod distributed_scheduler;
 mod error;
 mod filters;
 mod gossip_discovery; // Improved gossip-based peer discovery
 mod graphql;
+mod hardware;
+mod inference; // AI inference execution
+mod inference_runtime;
 mod ipfs;
 mod iroh_network; // Iroh-based networking
 mod kadena; // Kadena blockchain integration
+mod metering;
 mod metrics; // Performance metrics
+mod model_registry;
 mod mqtt_bridge;
 mod network_resilience; // Circuit breaker, reputation, bandwidth throttling
 mod node_region; // Node region detection
 mod peer_registry; // Centralized peer lifecycle management
 mod retry; // Enhanced retry and circuit breaker mechanisms
+mod security;
 mod storage;
 mod sync; // Data synchronization with CRDT
-mod inference; // AI inference execution
 
 // Use jemalloc on Linux for better multi-threaded allocation performance
 #[cfg(all(target_os = "linux", feature = "jemalloc"))]
@@ -74,6 +82,67 @@ async fn metrics_handler() -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Support isolated subprocess inference worker mode cleanly before initializing network/ports
+    if std::env::args().any(|a| a == "--inference-worker") {
+        let rt = std::sync::Arc::new(inference_runtime::InferenceRuntimeManager::new());
+        if let Ok(cfg) = config::Config::load() {
+            let worker_data_dir = std::path::PathBuf::from(&cfg.node.data_dir);
+            if let Ok(sled_db) = sled::open(worker_data_dir.join("runtime_worker_sled")) {
+                if let Ok(reg) = model_registry::ModelRegistry::open(
+                    sled_db,
+                    worker_data_dir.join("models"),
+                    cfg.resources.max_disk_bytes,
+                    cfg.inference.trusted_publishers.clone(),
+                ) {
+                    let _ = inference_runtime::bootstrap_installed_backends(&reg, &rt, &cfg).await;
+                }
+            }
+        }
+        return inference_runtime::worker::run_stdio_worker_loop(move |req| {
+            let rt = std::sync::Arc::clone(&rt);
+            Box::pin(async move {
+                match req {
+                    inference_runtime::worker::WorkerIpcRequest::Execute {
+                        request_id,
+                        model_id,
+                        input,
+                    } => {
+                        let r = inference_runtime::RuntimeRequest {
+                            request_id: request_id.clone(),
+                            model_id,
+                            input,
+                            cancel: inference_runtime::CancellationHandle::new(),
+                        };
+                        match rt.execute(r).await {
+                            Ok(resp) => inference_runtime::worker::WorkerIpcResponse::Result {
+                                request_id: resp.request_id,
+                                output: resp.output,
+                                accounting: resp.accounting,
+                            },
+                            Err(e) => inference_runtime::worker::WorkerIpcResponse::Error {
+                                request_id: Some(request_id),
+                                message: e.to_string(),
+                            },
+                        }
+                    }
+                    inference_runtime::worker::WorkerIpcRequest::Cancel { request_id } => {
+                        let _ = rt.cancel(&request_id).await;
+                        inference_runtime::worker::WorkerIpcResponse::Error {
+                            request_id: Some(request_id),
+                            message: "cancelled".to_string(),
+                        }
+                    }
+                    inference_runtime::worker::WorkerIpcRequest::Ping
+                    | inference_runtime::worker::WorkerIpcRequest::Shutdown => {
+                        unreachable!("handled by run_stdio_worker_loop")
+                    }
+                }
+            })
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Inference worker failed: {}", e));
+    }
+
     // Initialize logging with filters
     // Filter out noisy Iroh warnings that don't indicate real problems:
     // - AEAD errors: crypto mismatch with incompatible peers (normal in heterogeneous network)
@@ -122,7 +191,7 @@ async fn main() -> Result<()> {
     // Initialize single shared Iroh node</parameter>
     // Initialize single shared Iroh node
     tracing::info!("Initializing shared Iroh node...");
-    let data_dir = std::path::PathBuf::from("./data/iroh");
+    let data_dir = std::path::PathBuf::from(&config.node.data_dir);
     tokio::fs::create_dir_all(&data_dir).await?;
 
     // Load or generate secret key for persistent identity
@@ -151,16 +220,19 @@ async fn main() -> Result<()> {
             // iroh 0.98: SecretKey::generate() no longer takes an RNG argument.
             let key = iroh::SecretKey::generate();
             tokio::fs::write(&key_path, key.to_bytes()).await?;
-            tracing::info!("Generated new Iroh secret key");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+            }
+            tracing::info!("Generated new Iroh secret key (mode 0600 on Unix)");
             key
         }
     };
 
-    // Use fixed port 31001 for predictable peer-to-peer connectivity
-    let bind_addr = std::net::SocketAddrV4::new(
-        std::net::Ipv4Addr::UNSPECIFIED, // 0.0.0.0 - listen on all interfaces
-        31001,                           // Fixed port for bootstrap configuration
-    );
+    let bind_addr = std::env::var("IROH_BIND_ADDR")
+        .unwrap_or_else(|_| "0.0.0.0:31001".to_owned())
+        .parse::<std::net::SocketAddrV4>()?;
     let dht_discovery = DhtAddressLookup::builder();
     let mdns = MdnsAddressLookup::builder();
 
@@ -174,7 +246,7 @@ async fn main() -> Result<()> {
         .address_lookup(dht_discovery)
         .address_lookup(mdns)
         .relay_mode(iroh::RelayMode::Default) // Use n0's default relay servers for NAT traversal
-        .bind_addr(std::net::SocketAddr::V4(bind_addr))? // Bind to fixed port 31001 for bootstrap peer connectivity
+        .bind_addr(std::net::SocketAddr::V4(bind_addr))?
         .bind()
         .await?;
 
@@ -243,10 +315,168 @@ async fn main() -> Result<()> {
     let gossip = iroh_gossip::Gossip::builder().spawn(endpoint.clone());
     tracing::info!("Gossip protocol initialized");
 
-    // Build protocol router with both blobs AND gossip protocols
+    // Initialize hardware discovery, runtime manager, signed model registry, scheduler, compute VM & metering
+    let hw_profile = hardware::HardwareProfile::discover(&data_dir);
+    let runtime_sled_path = data_dir.join("runtime_state_sled");
+    let runtime_sled = sled::open(&runtime_sled_path)?;
+    let strict_prod = matches!(
+        std::env::var("CYBERFLY_ENV").as_deref(),
+        Ok("production") | Ok("prod")
+    ) || matches!(std::env::var("CYBERFLY_STRICT_SECURITY").as_deref(), Ok("1") | Ok("true"));
+    if strict_prod {
+        config
+            .security
+            .validate_production()
+            .map_err(|e| anyhow::anyhow!("Strict production security check failed: {}", e))?;
+    } else if !config.security.require_auth {
+        tracing::warn!(
+            api_host = %config.api_host,
+            "SECURITY WARNING: starting with security.require_auth=false; set [security].require_auth=true before public deployment"
+        );
+    }
+
+    let model_registry = std::sync::Arc::new(model_registry::ModelRegistry::open_with_policy(
+        runtime_sled.clone(),
+        data_dir.join("models"),
+        config.resources.max_disk_bytes,
+        config.inference.trusted_publishers.clone(),
+        config.security.require_signed_models || !config.inference.trusted_publishers.is_empty(),
+    )?);
+    let runtime_manager = std::sync::Arc::new(inference_runtime::InferenceRuntimeManager::new());
+    let loaded_backends = inference_runtime::bootstrap_installed_backends(
+        &model_registry,
+        &runtime_manager,
+        &config,
+    )
+    .await;
+    tracing::info!(loaded_backends, "Initialized unified inference runtime backends from verified registry");
+
+    let ram_budget = if config.resources.max_ram_bytes > 0 {
+        config.resources.max_ram_bytes
+    } else {
+        hw_profile
+            .available_ram_bytes
+            .saturating_sub(config.resources.reserved_system_ram_bytes)
+    };
+    let admission_controller = std::sync::Arc::new(
+        distributed_scheduler::LeaseAdmissionController::new(
+            ram_budget,
+            config.resources.max_concurrent_inference as u32,
+            config.resources.max_concurrent_vms as u32,
+        ),
+    );
+    let dist_scheduler = std::sync::Arc::new(
+        distributed_scheduler::DistributedScheduler::with_state_db(runtime_sled.clone()),
+    );
+
+    let compute_vm = std::sync::Arc::new(
+        compute::ComputeVmManager::new(
+            &config.compute.runtime_dir,
+            &config.compute.firecracker_bin,
+            &config.compute.jailer_bin,
+            config.compute.use_jailer,
+            config.compute.max_vms,
+            config.compute.max_vcpu_per_vm,
+            config.compute.max_ram_mb_per_vm,
+        )?
+        .with_max_lease_secs(config.compute.max_lease_secs),
+    );
+    for img_cfg in &config.compute.approved_images {
+        let kind = match img_cfg.kind.to_ascii_lowercase().as_str() {
+            "kernel" => compute::VmImageKind::Kernel,
+            "rootfs" => compute::VmImageKind::Rootfs,
+            other => {
+                tracing::warn!(image_id = %img_cfg.id, kind = %other, "Skipping VM image with unknown kind");
+                continue;
+            }
+        };
+        let img = compute::ApprovedVmImage {
+            image_id: img_cfg.id.clone(),
+            kind,
+            sha256_hex: img_cfg.sha256.clone(),
+            size_bytes: 0,
+            local_path: std::path::PathBuf::from(&img_cfg.path),
+        };
+        if let Err(e) = compute_vm.register_approved_image(img) {
+            tracing::warn!(image_id = %img_cfg.id, error = %e, "Failed registering approved VM image");
+        }
+    }
+    let metering_ledger = std::sync::Arc::new(metering::MeteringLedger::open(
+        runtime_sled,
+        &config.metering.currency_unit,
+    ));
+
+    let signing_key_early = std::sync::Arc::new(ed25519_dalek::SigningKey::from_bytes(
+        &secret_key_clone.to_bytes(),
+    ));
+
+    let advertised_models = model_registry
+        .list_manifests()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| distributed_scheduler::AdvertisedModelInfo {
+            model_id: m.model_id,
+            revision: m.revision,
+            family: m.capabilities.family,
+            backend: m.capabilities.backend,
+            quantization: m.quantization,
+            max_context_tokens: m.capabilities.max_context_tokens,
+            embedding_dimensions: m.capabilities.embedding_dimensions,
+            languages: m.capabilities.languages,
+            supports_streaming: m.capabilities.supports_streaming,
+            supports_multimodal: m.capabilities.supports_multimodal,
+            min_ram_bytes: m.hardware.min_ram_bytes,
+            min_vram_bytes: m.hardware.min_vram_bytes,
+        })
+        .collect();
+
+    let local_compute_ad = std::sync::Arc::new(tokio::sync::RwLock::new(Some(
+        distributed_scheduler::NodeAdvertisement {
+            node_id: node_id.to_string(),
+            region: node_region::get_node_region(),
+            platform: distributed_scheduler::ComputeNodePlatform::DesktopServer,
+            timestamp_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
+            ttl_ms: 45_000,
+            sequence_no: 1,
+            cpu_cores: hw_profile.cpu.logical_cores,
+            free_ram_bytes: admission_controller.free_ram_bytes(),
+            free_vram_bytes: hw_profile.free_vram_bytes(),
+            gpu_backends: hw_profile.gpus.iter().map(|g| g.backend).collect(),
+            free_inference_slots: admission_controller.free_inference_slots(),
+            queue_depth: 0,
+            kvm_available: hw_profile.virtualization.kvm_available,
+            free_vm_slots: admission_controller.free_vm_slots(),
+            models: advertised_models,
+            pricing: distributed_scheduler::NodePricingSchedule {
+                price_per_1k_tokens: config.metering.price_per_1k_tokens,
+                price_per_ocr_page: config.metering.price_per_ocr_page,
+                price_per_tts_1k_chars: config.metering.price_per_tts_1k_chars,
+                price_per_vcpu_hour: config.metering.price_per_vcpu_hour,
+            },
+        },
+    )));
+
+    let compute_rpc_handler = distributed_scheduler::ComputeProtocolHandler::new(
+        runtime_manager.clone(),
+        admission_controller.clone(),
+        local_compute_ad.clone(),
+    )
+    .with_security(
+        if config.compute.enabled {
+            Some(compute_vm.clone())
+        } else {
+            None
+        },
+        Some(signing_key_early),
+        config.security.require_signed_p2p,
+        config.security.p2p_allowed_peers.clone(),
+    );
+
+    // Build protocol router with blobs, gossip, AND `/cyberfly/compute/1` protocols
     let router = iroh::protocol::Router::builder(endpoint.clone())
         .accept(iroh_blobs::ALPN, blobs.clone())
         .accept(iroh_gossip::ALPN, gossip.clone())
+        .accept(distributed_scheduler::CYBERFLY_COMPUTE_ALPN, compute_rpc_handler)
         .spawn();
 
     tracing::info!("Iroh router spawned with shared components");
@@ -378,6 +608,8 @@ async fn main() -> Result<()> {
 
     // Attach scheduler to network for receiving gossip jobs
     network.attach_inference_scheduler(inference_scheduler.clone());
+    // Attach decentralized compute & inference capability directory + local signed beacon
+    network.attach_distributed_scheduler(dist_scheduler.clone(), local_compute_ad.clone());
     tracing::info!("InferenceScheduler attached to network for job routing");
 
     // Create channel for worker to send results for gossip broadcast
@@ -680,22 +912,24 @@ async fn main() -> Result<()> {
     tracing::info!("🔧 Creating GraphQL server...");
     let graphql_server = match tokio::time::timeout(
         tokio::time::Duration::from_secs(30),
-        graphql::create_server(
+        graphql::create_server_with_security(
             storage.clone(),
             ipfs,
             Some(sync_manager),
-            Some(endpoint_for_graphql), // Pass endpoint instead of wrapped network
-            Some(discovered_peers_map), // Pass discovered peers map
-            None,   // IrohNetwork not needed - GraphQL uses Endpoint directly
-            Some(peer_registry.clone()), // Pass PeerRegistry for mesh summary
-            Some(network_resilience.clone()), // Pass NetworkResilience for circuit breaker, reputation, bandwidth
-            relay_url_with_public_ip, // Pass relay URL with public IP
+            Some(endpoint_for_graphql),
+            Some(discovered_peers_map),
+            None,
+            Some(peer_registry.clone()),
+            Some(network_resilience.clone()),
+            relay_url_with_public_ip,
             mqtt_tx,
             mqtt_to_gossip_tx,
             mqtt_store,
             Some(message_broadcast_tx.clone()),
             Some(sync_out_tx.clone()),
             Some(inference_scheduler),
+            &config.security.cors_allowed_origins,
+            config.inference.max_input_bytes,
         )
     ).await {
         Ok(Ok(server)) => {
@@ -793,16 +1027,65 @@ async fn main() -> Result<()> {
         Err(_) => config.api_host.clone(),
     };
     
-    tracing::info!(
-        "🚀 GraphQL API listening on {}:{} (bind: {}:{})",
+    let signing_key_arc = std::sync::Arc::new(ed25519_dalek::SigningKey::from_bytes(
+        &secret_key_clone.to_bytes(),
+    ));
+    let v1_state = api_v1::ApiV1State {
+        runtime: runtime_manager.clone(),
+        registry: model_registry,
+        scheduler: dist_scheduler,
+        admission: admission_controller.clone(),
+        compute_vm: compute_vm.clone(),
+        metering: metering_ledger,
+        rate_limiter: std::sync::Arc::new(security::TenantRateLimiter::new(
+            config.security.rate_limit_rpm,
+            config.security.max_tokens_per_minute,
+        )),
+        audit: std::sync::Arc::new(security::AuditLogger::new(
+            config.security.audit_log_enabled,
+            512,
+        )),
+        signing_key: signing_key_arc,
+        endpoint: Some(endpoint.clone()),
+        local_node_id: node_id.to_string(),
+        data_dir: data_dir.clone(),
+        api_keys: config.security.api_keys.clone(),
+        require_auth: config.security.require_auth,
+        allow_remote_routing: true,
+        compute_enabled: config.compute.enabled,
+        max_input_bytes: config.inference.max_input_bytes,
+        max_tts_chars: config.inference.tts.max_input_chars,
+        request_owners: std::sync::Arc::new(dashmap::DashMap::new()),
+        remote_vm_hosts: std::sync::Arc::new(dashmap::DashMap::new()),
+    };
+
+    // Background reaper enforcing execution lease and MicroVM expirations cleanly
+    {
+        let adm = admission_controller.clone();
+        let vm_mgr = compute_vm.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+            loop {
+                interval.tick().await;
+                let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                let _ = adm.reap_expired(now).await;
+                let _ = vm_mgr.enforce_leases().await;
+                metrics::COMPUTE_VMS_ACTIVE.set(vm_mgr.list_instances().len() as i64);
+            }
+        });
+    }
+
+    tracing::info!("🚀 GraphQL API listening on {}:{} (bind: {}:{})",
         api_public_ip,
         config.api_port,
         config.api_host,
         config.api_port
     );
     tracing::info!("📊 GraphQL Playground: http://{}:{}/", api_public_ip, config.api_port);
-    
-    axum::serve(listener, graphql_server.into_make_service()).await?;
+    tracing::info!("🧠 OpenAI & CyberFly Compute REST API: http://{}:{}/v1/models", api_public_ip, config.api_port);
+
+    let full_app = graphql_server.merge(api_v1::v1_router(v1_state));
+    axum::serve(listener, full_app.into_make_service()).await?;
 
     Ok(())
 }

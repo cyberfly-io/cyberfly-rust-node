@@ -1,0 +1,31 @@
+groups:
+  - name: cyberfly-private
+    rules:
+      - alert: CyberFlyTargetDown
+        expr: 'up{job="cyberfly"} == 0'
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Check private scrape connectivity and service health.
+      - alert: CyberFlyRepeatedRestarts
+        expr: 'increase(cyberfly_runtime_worker_restarts_total[10m]) >= 3'
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Inspect the failed worker and quarantine its model revision.
+      - alert: CyberFlyHighErrorRate
+        expr: 'rate(cyberfly_runtime_requests_failed_total[5m]) / clamp_min(rate(cyberfly_runtime_requests_total[5m]), 0.001) > 0.05 and increase(cyberfly_runtime_requests_total[5m]) >= 20'
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Inspect error codes, worker availability and admission limits.
+      - alert: CyberFlyHostLowMemory
+        expr: 'node_memory_MemAvailable_bytes{job="cyberfly-host"} / node_memory_MemTotal_bytes{job="cyberfly-host"} < 0.1'
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Pause new reservations and inspect resident memory before restarting workers.

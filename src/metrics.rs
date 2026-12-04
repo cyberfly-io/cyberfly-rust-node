@@ -272,6 +272,61 @@ lazy_static! {
         )
         .buckets(vec![1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0])
     ).unwrap();
+
+    // ============================================================================
+    // Unified Runtime, Compute VM & Distributed Scheduler Metrics
+    // ============================================================================
+
+    /// Total unified inference runtime requests
+    pub static ref RUNTIME_REQUESTS_TOTAL: IntCounter = IntCounter::new(
+        "cyberfly_runtime_requests_total",
+        "Total unified inference runtime requests served"
+    ).unwrap();
+
+    /// Total failed unified inference runtime requests
+    pub static ref RUNTIME_REQUESTS_FAILED: IntCounter = IntCounter::new(
+        "cyberfly_runtime_requests_failed_total",
+        "Total failed unified inference runtime requests"
+    ).unwrap();
+
+    /// Total generated LLM tokens across llama.cpp workers
+    pub static ref RUNTIME_TOKENS_GENERATED_TOTAL: IntCounter = IntCounter::new(
+        "cyberfly_runtime_tokens_generated_total",
+        "Total completion tokens generated across native LLM backends"
+    ).unwrap();
+
+    /// Total isolated worker process restarts
+    pub static ref RUNTIME_WORKER_RESTARTS_TOTAL: IntCounter = IntCounter::new(
+        "cyberfly_runtime_worker_restarts_total",
+        "Total worker process crashes/restarts handled by supervisor"
+    ).unwrap();
+
+    /// Unified runtime execution latency in milliseconds
+    pub static ref RUNTIME_EXECUTION_LATENCY_MS: Histogram = Histogram::with_opts(
+        HistogramOpts::new(
+            "cyberfly_runtime_execution_latency_ms",
+            "Unified inference runtime end-to-end execution latency in milliseconds"
+        )
+        .buckets(vec![5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 15000.0, 60000.0])
+    ).unwrap();
+
+    /// Active execution leases granted by admission controller
+    pub static ref DISTRIBUTED_LEASES_ACTIVE: IntGauge = IntGauge::new(
+        "cyberfly_distributed_leases_active",
+        "Current active distributed compute/inference leases"
+    ).unwrap();
+
+    /// Validated remote peer compute advertisements currently known
+    pub static ref DISTRIBUTED_ADVERTISED_PEERS: IntGauge = IntGauge::new(
+        "cyberfly_distributed_advertised_peers",
+        "Number of non-expired signed peer compute advertisements"
+    ).unwrap();
+
+    /// Active microVMs / sandboxes managed by ComputeVmManager
+    pub static ref COMPUTE_VMS_ACTIVE: IntGauge = IntGauge::new(
+        "cyberfly_compute_vms_active",
+        "Current running isolated compute VMs"
+    ).unwrap();
 }
 
 /// Initialize metrics registry
@@ -338,6 +393,16 @@ pub fn init_metrics() {
     REGISTRY.register(Box::new(INFERENCE_JOBS_COMPLETED.clone())).unwrap();
     REGISTRY.register(Box::new(INFERENCE_JOBS_TIMEOUTS.clone())).unwrap();
     REGISTRY.register(Box::new(INFERENCE_LATENCY_MS.clone())).unwrap();
+
+    // Register unified runtime & compute metrics
+    REGISTRY.register(Box::new(RUNTIME_REQUESTS_TOTAL.clone())).unwrap();
+    REGISTRY.register(Box::new(RUNTIME_REQUESTS_FAILED.clone())).unwrap();
+    REGISTRY.register(Box::new(RUNTIME_TOKENS_GENERATED_TOTAL.clone())).unwrap();
+    REGISTRY.register(Box::new(RUNTIME_WORKER_RESTARTS_TOTAL.clone())).unwrap();
+    REGISTRY.register(Box::new(RUNTIME_EXECUTION_LATENCY_MS.clone())).unwrap();
+    REGISTRY.register(Box::new(DISTRIBUTED_LEASES_ACTIVE.clone())).unwrap();
+    REGISTRY.register(Box::new(DISTRIBUTED_ADVERTISED_PEERS.clone())).unwrap();
+    REGISTRY.register(Box::new(COMPUTE_VMS_ACTIVE.clone())).unwrap();
     
     tracing::info!("Metrics registry initialized with {} collectors", REGISTRY.gather().len());
 }

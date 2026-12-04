@@ -1,0 +1,53 @@
+name: Build and Test Profiles
+
+on:
+  push:
+    branches: [main, feat/decentralized-compute-ai-inference]
+  pull_request:
+    branches: [main, feat/decentralized-compute-ai-inference]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  profile-matrix:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: storage-only
+            flags: --no-default-features
+          - name: default-onnx
+            flags: ""
+          - name: firecracker-control
+            flags: --no-default-features --features compute-firecracker
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system build deps
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check examples
+        run: cargo check --locked ${{ matrix.flags }} --examples --jobs 2
+      - name: Run unit tests
+        run: cargo test --locked ${{ matrix.flags }} --lib --jobs 2
+      - name: Run security and E2E integration suites
+        run: cargo test --locked ${{ matrix.flags }} --test security_regression --test compute_ai_e2e --jobs 2
+
+  native-linux-full:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native deps (cmake, clang, poppler)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config clang libclang-dev libssl-dev poppler-utils
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Link release binary with all native features
+        env:
+          CYBERFLY_DEV_ROOT: ${{ runner.temp }}/cyberfly
+          JOBS: 2
+        run: bash scripts/build-linux-native.sh --release

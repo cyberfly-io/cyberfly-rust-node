@@ -1,5 +1,5 @@
 // Integration test for PaddleOCR pipeline
-#[cfg(test)]
+#[cfg(all(test, feature = "inference-onnx"))]
 mod ocr_tests {
     use std::path::PathBuf;
     use ort::session::Session;

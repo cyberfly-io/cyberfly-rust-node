@@ -1106,6 +1106,7 @@ fn rotate_image(rgb_data: &[u8], width: u32, height: u32, angle: u32) -> Option<
 
 /// Detect document orientation using PP-LCNet model (0°, 90°, 180°, 270°)
 /// Returns the rotation angle needed to correct the document
+#[cfg(feature = "inference-onnx")]
 fn detect_document_orientation(
     img: &image::DynamicImage,
     ori_session: &std::sync::Arc<std::sync::Mutex<ort::session::Session>>,
@@ -1175,6 +1176,7 @@ fn detect_document_orientation(
 
 /// Detect text line orientation using PP-LCNet model (0° vs 180°)
 /// Returns true if 180° rotation is needed
+#[cfg(feature = "inference-onnx")]
 fn detect_textline_orientation(
     crop_rgb: &[u8],
     width: u32,
@@ -1391,6 +1393,7 @@ struct TextLine {
 /// 
 /// Takes raw RGB pixel data of a text crop, resizes to recognition input size,
 /// creates ONNX input tensor, runs inference, and decodes CTC output.
+#[cfg(feature = "inference-onnx")]
 fn recognize_text_crop(
     crop_rgb: &[u8],
     crop_width: u32,
@@ -2213,6 +2216,7 @@ pub mod worker {
         /// Whether worker is running
         running: std::sync::atomic::AtomicBool,
         /// Per-model ONNX Runtime session cache (model_name -> Session)
+        #[cfg(feature = "inference-onnx")]
         session_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<ort::session::Session>>>>>,
     }
 
@@ -2230,6 +2234,7 @@ pub mod worker {
                 secret_key,
                 blob_store,
                 running: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "inference-onnx")]
                 session_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             }
         }
@@ -2311,16 +2316,22 @@ pub mod worker {
             }
         }
 
-        /// Execute full OCR pipeline using ocr-rs (MNN-based PaddleOCR v5)
-        /// 
-        /// Uses ocr-rs which provides:
-        /// 1. Det - DBNet text detection (MNN)
-        /// 2. Rec - CRNN text recognition with CTC decoding (MNN)
+        /// Execute full OCR pipeline using ocr-rs (legacy MNN-based PaddleOCR v5)
         async fn execute_combined_ocr(
             &self,
             input_uri: &str,
             job: &InferenceJob,
         ) -> Result<String> {
+            #[cfg(not(feature = "legacy-mnn-ocr"))]
+            {
+                let _ = (input_uri, job);
+                return Err(InferenceError::ExecutionFailed(
+                    "Legacy MNN OCR requires the `legacy-mnn-ocr` feature; use PP-OCRv5/v6 NCNN endpoint (/v1/ocr) instead".to_string(),
+                ));
+            }
+
+            #[cfg(feature = "legacy-mnn-ocr")]
+            {
             use ocr_rs::OcrEngine;
             
             info!(job_id = %job.job_id, "🔤 Starting OCR pipeline using ocr-rs (MNN)");
@@ -2448,12 +2459,27 @@ pub mod worker {
             
             let temp_result = InferenceResult::success(job.job_id.clone(), self.node_id, String::new(), 0);
             self.store_blob_with_metadata(&job.job_id, output_json, &temp_result).await
+            }
         }
 
+
+        #[cfg(not(feature = "inference-onnx"))]
+        async fn execute_tflite_inference(
+            &self,
+            _model_path: &PathBuf,
+            _input_uri: &str,
+            job: &InferenceJob,
+        ) -> Result<String> {
+            Err(InferenceError::ExecutionFailed(format!(
+                "ONNX inference for model '{}' requires the `inference-onnx` Cargo feature",
+                job.model_name
+            )))
+        }
 
         /// Execute ONNX inference using ONNX Runtime (ort)
         ///
         /// Loads the model, processes input, runs inference, and returns output URI.
+        #[cfg(feature = "inference-onnx")]
         async fn execute_tflite_inference(
             &self,
             model_path: &PathBuf,
@@ -2781,10 +2807,18 @@ pub mod worker {
             use image::imageops::FilterType;
             use image::GenericImageView;
 
-            // Helper to decode image bytes with aspect-ratio preserving resize and center padding
-            // This prevents character distortion in OCR recognition
+            // Decode image bytes safely with header-level decompression limits before pixel allocation
             fn decode_and_resize_preserve_aspect(bytes: &[u8], w: u32, h: u32) -> std::result::Result<Vec<u8>, String> {
-                let img = image::load_from_memory(bytes).map_err(|e| format!("Image decode failed: {}", e))?;
+                const MAX_LEGACY_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+                const MAX_LEGACY_PIXELS: u64 = 16_000_000;
+                const MAX_LEGACY_DIM: u32 = 8192;
+                let img = crate::security::decode_image_bounded(
+                    bytes,
+                    MAX_LEGACY_IMAGE_BYTES,
+                    MAX_LEGACY_PIXELS,
+                    MAX_LEGACY_DIM,
+                )
+                .map_err(|e| e.to_string())?;
                 
                 let (orig_w, orig_h) = img.dimensions();
                 
@@ -2793,8 +2827,8 @@ pub mod worker {
                 let scale_h = h as f32 / orig_h as f32;
                 let scale = scale_w.min(scale_h);
                 
-                let new_w = (orig_w as f32 * scale).round() as u32;
-                let new_h = (orig_h as f32 * scale).round() as u32;
+                let new_w = ((orig_w as f32 * scale).round() as u32).clamp(1, w);
+                let new_h = ((orig_h as f32 * scale).round() as u32).clamp(1, h);
                 
                 // Resize preserving aspect ratio
                 let resized = img.resize(new_w, new_h, FilterType::Triangle);
@@ -2818,17 +2852,19 @@ pub mod worker {
                 // For now, return a zeroed RGB image of requested size
                 Ok(vec![0u8; target_width * target_height * 3])
             } else if input_uri.starts_with("file://") {
-                let path = input_uri.strip_prefix("file://").unwrap();
-                let bytes = tokio::fs::read(path).await
-                    .map_err(|e| InferenceError::InputLoadFailed(format!("Failed to read file: {}", e)))?;
-                decode_and_resize_preserve_aspect(&bytes, target_width as u32, target_height as u32)
-                    .map_err(|e| InferenceError::InputLoadFailed(e))
+                Err(InferenceError::InputLoadFailed(
+                    "Local file:// URIs are blocked by security policy".to_string(),
+                )
+                .into())
             } else if input_uri.starts_with("http://") || input_uri.starts_with("https://") {
-                // Download from URL
-                let response = reqwest::get(input_uri).await
-                    .map_err(|e| InferenceError::InputLoadFailed(format!("HTTP request failed: {}", e)))?;
-                let bytes = response.bytes().await
-                    .map_err(|e| InferenceError::InputLoadFailed(format!("Failed to read response: {}", e)))?;
+                let bytes = crate::security::fetch_remote_media_safely(
+                    input_uri,
+                    16 * 1024 * 1024,
+                    15,
+                    true,
+                )
+                .await
+                .map_err(|e| InferenceError::InputLoadFailed(e.to_string()))?;
                 decode_and_resize_preserve_aspect(&bytes, target_width as u32, target_height as u32)
                     .map_err(|e| InferenceError::InputLoadFailed(e))
             } else {
@@ -2841,6 +2877,7 @@ pub mod worker {
         }
 
         /// Process ONNX Runtime outputs and convert to JSON
+        #[cfg(feature = "inference-onnx")]
         fn process_ort_outputs(
             &self,
             outputs: &ort::session::output::SessionOutputs<'_>,

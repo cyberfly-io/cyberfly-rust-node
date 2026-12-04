@@ -109,35 +109,35 @@ impl TtlMetadata {
 
 // Data structures for different Redis-like types
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StringValue {
+pub struct StringValue {
     value: String,
     metadata: Option<SignatureMetadata>,
     ttl: Option<TtlMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct HashValue {
+pub struct HashValue {
     fields: HashMap<String, String>,
     metadata: Option<SignatureMetadata>,
     ttl: Option<TtlMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ListValue {
+pub struct ListValue {
     items: Vec<String>,
     metadata: Option<SignatureMetadata>,
     ttl: Option<TtlMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct SetValue {
+pub struct SetValue {
     members: HashSet<String>,
     metadata: Option<SignatureMetadata>,
     ttl: Option<TtlMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct SortedSetValue {
+pub struct SortedSetValue {
     // Store JSON objects with scores for sorting
     // Key is the serialized JSON, value is the score (timestamp)
     members: BTreeMap<String, f64>,
@@ -162,7 +162,7 @@ pub struct StoredEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct JsonValue {
+pub struct JsonValue {
     data: serde_json::Value,
     // Track _id for deduplication if present
     id: Option<String>,
@@ -171,28 +171,28 @@ struct JsonValue {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StreamValue {
+pub struct StreamValue {
     entries: Vec<(String, Vec<(String, String)>)>,
     metadata: Option<SignatureMetadata>,
     ttl: Option<TtlMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct TimeSeriesValue {
+pub struct TimeSeriesValue {
     points: BTreeMap<i64, f64>,
     metadata: Option<SignatureMetadata>,
     ttl: Option<TtlMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct GeoValue {
+pub struct GeoValue {
     locations: HashMap<String, (f64, f64)>,
     metadata: Option<SignatureMetadata>,
     ttl: Option<TtlMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-enum StoredValue {
+pub enum StoredValue {
     String(StringValue),
     Hash(HashValue),
     List(ListValue),
@@ -202,6 +202,18 @@ enum StoredValue {
     Stream(StreamValue),
     TimeSeries(TimeSeriesValue),
     Geo(GeoValue),
+}
+
+impl StoredValue {
+    /// Construct a JSON stored value with no signature metadata or TTL.
+    pub fn from_json(data: serde_json::Value) -> Self {
+        Self::Json(JsonValue {
+            data,
+            id: None,
+            metadata: None,
+            ttl: None,
+        })
+    }
 }
 
 /// Tiered cache for performance optimization

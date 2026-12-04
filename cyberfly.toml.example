@@ -1,0 +1,88 @@
+# Example CyberFly Node Configuration (`cyberfly.toml`)
+# Load explicitly with CYBERFLY_CONFIG=./cyberfly.toml or place in working directory.
+
+[node]
+name = "cyberfly-prod-node-1"
+region = "auto"
+role = "hybrid" # storage | inference | compute | hybrid
+data_dir = "./data/iroh"
+
+[resources]
+max_ram_bytes = 0                    # 0 = auto-detect available host RAM minus reserve
+max_vram_bytes = 0
+max_disk_bytes = 68719476736         # 64 GiB cache limit for verified models & overlays
+reserved_system_ram_bytes = 1073741824 # 1 GiB reserved for OS and Iroh P2P
+max_concurrent_inference = 4
+max_concurrent_vms = 2
+operation_timeout_secs = 120
+
+[inference]
+enabled = true
+worker_isolation = false
+max_worker_restarts = 5
+request_queue_depth = 64
+default_timeout_secs = 120
+trusted_publishers = []
+
+[inference.llama]
+enabled = true
+default_chat_model = "gemma-4-e4b-it-qat"
+default_embedding_model = "embeddinggemma-2"
+context_length = 8192
+n_batch = 512
+threads = 0
+gpu_layers = 0
+enable_mmproj = false
+enable_speculative = false
+
+[inference.ocr]
+enabled = true
+default_profile = "v5"
+default_language = "en"
+worker_threads = 2
+use_vulkan = false
+max_side_len = 768
+box_threshold = 0.45
+bitmap_threshold = 0.2
+unclip_ratio = 1.4
+enable_angle_cls = true
+max_pdf_pages = 50
+
+[inference.tts]
+enabled = true
+mithi_enabled = true
+supertonic_enabled = true
+default_mithi_voice = "charvi"
+default_supertonic_voice = "M1"
+max_input_chars = 10000
+streaming_enabled = true
+
+[compute]
+enabled = false
+firecracker_bin = "firecracker"
+jailer_bin = "jailer"
+use_jailer = true
+runtime_dir = "./data/compute"
+default_vcpu = 1
+default_ram_mb = 512
+max_vcpu_per_vm = 8
+max_ram_mb_per_vm = 16384
+max_vms = 4
+default_lease_secs = 3600
+max_lease_secs = 86400
+network_cidr = "172.16.0.0/24"
+
+[security]
+require_auth = false
+api_keys = []
+rate_limit_rpm = 120
+max_tokens_per_minute = 250000
+audit_log_enabled = true
+
+[metering]
+enabled = true
+currency_unit = "CFLY-u"
+price_per_1k_tokens = 1.0
+price_per_ocr_page = 0.5
+price_per_tts_1k_chars = 0.25
+price_per_vcpu_hour = 10.0

@@ -283,3 +283,18 @@ createIndex(dbName: "sensors", indexName: "time_idx", field: "timestamp", indexT
 - [ ] Index compression
 - [ ] Async index building for large datasets
 - [ ] TTL support (auto-expire indexed keys)
+
+---
+
+## Indexing Memory Management
+
+### Per-Key Memory Cost
+Each indexed key uses approximately **100-150 bytes** (`String` field value ~25-50B, key ref ~20-30B, `HashSet` ~24B, `HashMap` entry ~40B). At 3 indexes: 1K records ≈ 450 KB, 100K ≈ 45 MB, 1M ≈ 450 MB, 10M ≈ 4.5 GB (enforce `maxKeys` and `memoryLimitMB`).
+
+```graphql
+mutation {
+  createIndexWithLimits(dbName: "sensors", indexName: "value_idx", field: "value", indexType: "range", maxKeys: 1000000, memoryLimitMB: 500)
+}
+```
+
+Monitor usage with `getIndexStats(dbName, indexName)` (`memoryUsageBytes`, `memoryUsageMb`, `maxKeys`, `memoryLimitMb`) and `getTotalIndexMemory` (`totalBytes`, `totalMB`, `indexCount`). Rotate time-series indexes periodically, favor `exact` indexes for low-cardinality fields, and avoid indexing high-cardinality UUIDs or multi-KB values.
