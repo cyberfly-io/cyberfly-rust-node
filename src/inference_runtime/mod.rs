@@ -567,6 +567,24 @@ pub async fn bootstrap_installed_backends(
             continue;
         };
 
+        let manifest = if installed.active_revision == manifest.revision {
+            manifest
+        } else {
+            let key = format!("{}:{}", manifest.model_id, installed.active_revision);
+            match registry.get_manifest(&key) {
+                Ok(Some(active)) if active.model_id == installed.model_id
+                    && active.revision == installed.active_revision => active,
+                _ => {
+                    tracing::warn!(model = %manifest.model_id, "Installed revision manifest unavailable");
+                    continue;
+                }
+            }
+        };
+        if let Err(error) = registry.check_publisher_policy(&manifest) {
+            tracing::warn!(model = %manifest.model_id, %error, "Skipping model under current publisher policy");
+            continue;
+        }
+
         let mut primary_file = installed.install_dir.clone();
         let mut aux_files = HashMap::new();
         for asset in &manifest.files {

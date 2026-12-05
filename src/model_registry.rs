@@ -200,16 +200,21 @@ impl ModelRegistry {
         self.verify_manifest_signature_sync(manifest)
     }
 
-    /// Register or update a manifest after verifying signature when present (or requiring signature if publishers/policy enabled).
-    pub async fn register_manifest(&self, manifest: ModelManifest) -> Result<(), DbError> {
-        let has_trusted = self
+    pub(crate) fn check_publisher_policy(&self, manifest: &ModelManifest) -> Result<(), DbError> {
+        let has_trusted = !self
             .trusted_publishers
             .read()
-            .map(|g| !g.is_empty())
-            .unwrap_or(false);
+            .map_err(|_| DbError::InternalError("Publisher policy lock poisoned".into()))?
+            .is_empty();
         if manifest.signature_hex.is_some() || has_trusted || self.require_signed_models {
-            self.verify_manifest_signature_sync(&manifest)?;
+            self.verify_manifest_signature_sync(manifest)?;
         }
+        Ok(())
+    }
+
+    /// Register or update a manifest after verifying signature when present (or requiring signature if publishers/policy enabled).
+    pub async fn register_manifest(&self, manifest: ModelManifest) -> Result<(), DbError> {
+        self.check_publisher_policy(&manifest)?;
         self.store_manifest_unchecked(&manifest)
     }
 
@@ -291,14 +296,7 @@ impl ModelRegistry {
         manifest: &ModelManifest,
         staged_dir: &Path,
     ) -> Result<InstalledModelRecord, DbError> {
-        let has_trusted = self
-            .trusted_publishers
-            .read()
-            .map(|g| !g.is_empty())
-            .unwrap_or(false);
-        if manifest.signature_hex.is_some() || has_trusted || self.require_signed_models {
-            self.verify_manifest_signature_sync(manifest)?;
-        }
+        self.check_publisher_policy(manifest)?;
 
         let mut total_bytes = 0u64;
         for asset in &manifest.files {
@@ -1239,6 +1237,19 @@ pub fn default_catalog() -> Vec<ModelManifest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn persisted_unsigned_manifest_obeys_new_publisher_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = sled::open(dir.path().join("db")).unwrap();
+        let models = dir.path().join("models");
+        let permissive = ModelRegistry::open(db.clone(), models.clone(), 1024, vec![]).unwrap();
+        let manifest = default_catalog().remove(0);
+        permissive.register_manifest(manifest.clone()).await.unwrap();
+        let strict = ModelRegistry::open_with_policy(db, models, 1024, vec![], true).unwrap();
+        let persisted = strict.get_manifest(&manifest.model_id).unwrap().unwrap();
+        assert!(strict.check_publisher_policy(&persisted).is_err());
+    }
 
     #[tokio::test]
     async fn test_signed_manifest_verification_and_install_rollback() {

@@ -14,8 +14,11 @@ Queried the Hugging Face model API with blobs=true. Card license identifiers and
 
 The former Gemma Q4_K_M glob missed the chat weights. The pinned Q4_K_XL file is 4,215,695,776 bytes. See [Mithi intake](#mithi-tiny-intake) for 16 downloaded files, sizes, SHA-256 and BLAKE3. Model card metadata alone does not establish redistribution approval. No production publisher signature or distribution approval was issued. OCR accuracy, multilingual quality, streaming and remote execution remain open.
 
-Source review found that the Mithi reader constructs IDs with a character-code modulo operation instead of applying the distributed SentencePiece model and old2new mapping. A generated waveform alone cannot establish phonetic accuracy.
-Real execution attempt on Windows: VERIFIED_MITHI_DIR pointed to decompressed, hash-checked assets. cargo run --locked --offline --example acceptance_mithi -j 2 reached the native model loader and exited 1. Error: ORT load reader.onnx failed: Type (tensor(int8)) of output arg (QuantizeLinear_out0) of node (QuantizeLinear) does not match expected type (tensor(uint8)). No waveform was produced. Resolve graph/runtime compatibility and verify the official tokenizer before acoustic acceptance.
+## Native speech execution
+
+The Windows debug runner generated six Mithi WAVs in Tamil, Hindi, Telugu and English using the pinned frontend and weights. Both Charvi and Satvik ran. For “Hello Chennai” with Satvik and seed 1, Rust and the upstream JS engine each produced 17,400 samples at 24 kHz. Pearson correlation was 0.99983 and maximum absolute sample difference was 0.00887 or less on a normalized amplitude scale. First and warm Rust inference took 4.566 and 4.061 seconds for this 0.725-second clip. These measurements cover one development machine. Human listening review remains open.
+
+The Supertonic runner also generated a 1.48-second English WAV with voice M1. Production gateway execution remains open for both engines.
 
 ## Mithi Tiny intake
 

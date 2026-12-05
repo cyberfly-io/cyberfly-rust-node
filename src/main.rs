@@ -88,11 +88,12 @@ async fn main() -> Result<()> {
         if let Ok(cfg) = config::Config::load() {
             let worker_data_dir = std::path::PathBuf::from(&cfg.node.data_dir);
             if let Ok(sled_db) = sled::open(worker_data_dir.join("runtime_worker_sled")) {
-                if let Ok(reg) = model_registry::ModelRegistry::open(
+                if let Ok(reg) = model_registry::ModelRegistry::open_with_policy(
                     sled_db,
                     worker_data_dir.join("models"),
                     cfg.resources.max_disk_bytes,
                     cfg.inference.trusted_publishers.clone(),
+                    cfg.security.require_signed_models || !cfg.inference.trusted_publishers.is_empty(),
                 ) {
                     let _ = inference_runtime::bootstrap_installed_backends(&reg, &rt, &cfg).await;
                 }
