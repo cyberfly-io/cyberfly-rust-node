@@ -1,6 +1,7 @@
 mod api_v1;
 mod compute;
 mod config;
+mod startup_model;
 mod crdt;
 mod crypto;
 mod distributed_scheduler;
@@ -350,6 +351,8 @@ async fn main() -> Result<()> {
     )
     .await;
     tracing::info!(loaded_backends, "Initialized unified inference runtime backends from verified registry");
+
+    startup_model::start(model_registry.clone(), runtime_manager.clone(), config.clone());
 
     let ram_budget = if config.resources.max_ram_bytes > 0 {
         config.resources.max_ram_bytes

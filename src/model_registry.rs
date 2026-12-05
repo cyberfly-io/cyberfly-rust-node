@@ -1000,12 +1000,12 @@ pub fn default_catalog() -> Vec<ModelManifest> {
         },
         ModelManifest {
             model_id: "supertonic-3".into(),
-            revision: "supertone-v3".into(),
+            revision: "3cadd1ee6394adea1bd021217a0e650ede09a323".into(),
             quantization: "FP32-ONNX".into(),
             target_platform: "desktop_server".into(),
             capabilities: ModelCapabilities {
                 model_id: "supertonic-3".into(),
-                revision: "supertone-v3".into(),
+                revision: "3cadd1ee6394adea1bd021217a0e650ede09a323".into(),
                 family: ModelFamily::Tts,
                 backend: BackendKind::SupertonicOnnx,
                 supports_streaming: true,
@@ -1023,7 +1023,7 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 .map(String::from)
                 .collect(),
                 voices: vec![
-                    "F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5",
+                    "M1", "F1",
                 ]
                 .into_iter()
                 .map(String::from)
@@ -1043,9 +1043,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
             files: vec![
                 ModelFileAsset {
                     relative_path: "onnx/duration_predictor.onnx".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/duration_predictor.onnx".into(),
-                    size_bytes: 3_700_147,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/onnx/duration_predictor.onnx".into(),
+                    size_bytes: 3700147,
+                    sha256_hex: Some("c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -1053,9 +1053,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 },
                 ModelFileAsset {
                     relative_path: "onnx/text_encoder.onnx".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/text_encoder.onnx".into(),
-                    size_bytes: 36_416_150,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/onnx/text_encoder.onnx".into(),
+                    size_bytes: 36416150,
+                    sha256_hex: Some("c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -1063,9 +1063,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 },
                 ModelFileAsset {
                     relative_path: "onnx/vector_estimator.onnx".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/vector_estimator.onnx".into(),
-                    size_bytes: 256_534_781,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/onnx/vector_estimator.onnx".into(),
+                    size_bytes: 256534781,
+                    sha256_hex: Some("883ac868ea0275ef0e991524dc64f16b3c0376efd7c320af6b53f5b780d7c61c".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -1073,9 +1073,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 },
                 ModelFileAsset {
                     relative_path: "onnx/vocoder.onnx".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/vocoder.onnx".into(),
-                    size_bytes: 101_424_195,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/onnx/vocoder.onnx".into(),
+                    size_bytes: 101424195,
+                    sha256_hex: Some("085de76dd8e8d5836d6ca66826601f615939218f90e519f70ee8a36ed2a4c4ba".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -1083,9 +1083,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 },
                 ModelFileAsset {
                     relative_path: "onnx/tts.json".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/tts.json".into(),
-                    size_bytes: 4_096,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/onnx/tts.json".into(),
+                    size_bytes: 8253,
+                    sha256_hex: Some("42078d3aef1cd43ab43021f3c54f47d2d75ceb4e75f627f118890128b06a0d09".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -1093,9 +1093,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 },
                 ModelFileAsset {
                     relative_path: "onnx/unicode_indexer.json".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/unicode_indexer.json".into(),
-                    size_bytes: 262_144,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/onnx/unicode_indexer.json".into(),
+                    size_bytes: 277676,
+                    sha256_hex: Some("9bf7346e43883a81f8645c81224f786d43c5b57f3641f6e7671a7d6c493cb24f".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -1103,9 +1103,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 },
                 ModelFileAsset {
                     relative_path: "voice_styles/M1.json".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/voice_styles/M1.json".into(),
-                    size_bytes: 32_768,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/voice_styles/M1.json".into(),
+                    size_bytes: 291748,
+                    sha256_hex: Some("e35604687f5d23694b8e91593a93eec0e4eca6c0b02bb8ed69139ab2ea6b0a5b".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -1113,9 +1113,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 },
                 ModelFileAsset {
                     relative_path: "voice_styles/F1.json".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/voice_styles/F1.json".into(),
-                    size_bytes: 32_768,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/voice_styles/F1.json".into(),
+                    size_bytes: 292046,
+                    sha256_hex: Some("bbdec6ee00231c2c742ad05483df5334cab3b52fda3ba38e6a07059c4563dbc2".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: false,

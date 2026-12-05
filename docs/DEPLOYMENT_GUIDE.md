@@ -7,3 +7,10 @@ Candidate target topology: cyberfly.io marketing, docs.cyberfly.io documentation
 Build candidate: `JOBS=2 CYBERFLY_DEV_ROOT=$PWD/build-area bash scripts/build-linux-native.sh --release`. Require an isolated Linux account and an approved artifact inventory. Confirm the effective data path before upgrade: earlier binaries used ./data/iroh even when DATA_DIR or TOML selected another path. Set DATA_DIR to the absolute existing store before the first restart. Verify identity and inventory from a snapshot, keep per-release binaries separate from state.
 
 The template deploy/systemd/cyberfly-node@.service still targets a development checkout. Stage A requires an authorized staging destination, private credentials and measured limits. Stages B–E remain gated. No DNS, firewall, service restart, privileged operation or production command is approved by this report.
+
+
+## Automatic speech model
+
+ONNX-enabled hybrid and inference nodes download Supertonic 3 in the background on first startup when inference, TTS and that model are enabled. Allow approximately 400 MB of disk budget and outbound HTTPS to Hugging Face and its download CDN. Each asset is pinned to a revision, length and SHA-256 digest. The registry persists the verified installation for subsequent starts. Set CYBERFLY_AUTO_MODEL=off to disable automatic provisioning. Nodes requiring publisher signatures skip this unsigned built-in model.
+
+In the dashboard, choose AI Inference, load the catalog, and select supertonic-3 once it reports Loaded. Enter a short sentence, select M1 or F1 and generate speech.
