@@ -92,7 +92,7 @@ impl Default for ResourceSettings {
             max_ram_bytes: 0, // 0 = auto-detect available host RAM minus reserve
             max_vram_bytes: 0,
             max_disk_bytes: 64 * 1024 * 1024 * 1024, // 64 GiB model & VM cache cap
-            reserved_system_ram_bytes: 1024 * 1024 * 1024, // 1 GiB reserved for OS & P2P core
+            reserved_system_ram_bytes: (crate::hardware::detect_ram().0 / 4).min(1024 * 1024 * 1024), // Keep 25% for the system, up to 1 GiB
             max_concurrent_inference: 4,
             max_concurrent_vms: 2,
             operation_timeout_secs: 120,
@@ -225,6 +225,7 @@ impl Default for InferenceSettings {
             default_timeout_secs: 120,
             allowed_models: vec![
                 "gemma-4-e4b-it-qat".to_string(),
+                "smollm2-135m-instruct".to_string(),
                 "embeddinggemma-2".to_string(),
                 "pp-ocrv5".to_string(),
                 "pp-ocrv6".to_string(),

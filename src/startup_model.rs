@@ -32,10 +32,18 @@ pub fn start(
             "gemma-4-e4b-it-qat",
             cfg!(feature = "inference-llamacpp") && config.inference.llama.enabled,
         ),
+        ("smollm2-135m-instruct", cfg!(feature = "inference-llamacpp") && config.inference.llama.enabled),
     ];
     tokio::spawn(async move {
         for (model, enabled) in candidates {
             if !enabled || (!allowed.is_empty() && !allowed.iter().any(|id| id == model)) {
+                continue;
+            }
+            if model == "smollm2-135m-instruct" && runtime.get_backend("gemma-4-e4b-it-qat").await.is_some() {
+                continue;
+            }
+            if !default_catalog().iter().any(|m| m.model_id == model && m.hardware.fits_local_cpu(&config)) {
+                tracing::info!(model, "Skipping download outside the available hardware budget");
                 continue;
             }
             match provision(registry.clone(), config.resources.max_disk_bytes, model).await {

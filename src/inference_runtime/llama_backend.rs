@@ -1016,11 +1016,24 @@ async fn run_llama_chat_blocking(
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
     use cyberfly_llama_sys::{ffi, LlamaContext, LlamaSamplerChain, MtmdBitmap, MtmdContext};
 
-    let prompt = format_gemma4_prompt(
-        &messages,
-        &tools,
-        sampling.json_object || sampling.json_schema.is_some(),
-    );
+    let prompt = if model.chat_template().is_some_and(|template| template.contains("<|im_start|>")) {
+        if !tools.is_empty() || messages.iter().any(|m| m.parts.iter().any(|part| !matches!(part, ContentPart::Text { .. }))) {
+            return Err(DbError::InvalidData("This chat model accepts text messages only".into()));
+        }
+        let mut prompt = String::new();
+        for message in &messages {
+            let role = match message.role {
+                ChatRole::User => "user", ChatRole::Assistant => "assistant",
+                ChatRole::System => "system", ChatRole::Tool => return Err(DbError::InvalidData("Tool messages unsupported".into())),
+            };
+            let content = message.content.replace("<|im_start|>", "").replace("<|im_end|>", "").replace("<|endoftext|>", "");
+            prompt.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+        }
+        prompt.push_str("<|im_start|>assistant\n");
+        prompt
+    } else {
+        format_gemma4_prompt(&messages, &tools, sampling.json_object || sampling.json_schema.is_some())
+    };
 
     tokio::task::spawn_blocking(move || -> Result<(String, u64, u64, String), DbError> {
         let mut ctx = LlamaContext::new(
