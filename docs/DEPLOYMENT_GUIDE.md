@@ -14,3 +14,8 @@ The template deploy/systemd/cyberfly-node@.service still targets a development c
 ONNX-enabled hybrid and inference nodes download Supertonic 3 in the background on first startup when inference, TTS and that model are enabled. Allow approximately 400 MB of disk budget and outbound HTTPS to Hugging Face and its download CDN. Each asset is pinned to a revision, length and SHA-256 digest. The registry persists the verified installation for subsequent starts. Set CYBERFLY_AUTO_MODEL=off to disable automatic provisioning. Nodes requiring publisher signatures skip this unsigned built-in model.
 
 In the dashboard, choose AI Inference, load the catalog, and select supertonic-3 once it reports Loaded. Enter a short sentence, select M1 or F1 and generate speech.
+
+
+## Automatic chat model
+
+The Docker image includes the CPU llama.cpp backend for AMD64 and ARM64. Eligible inference and hybrid nodes provision Gemma 4 E4B IT QAT after speech, using the pinned 4,215,695,776-byte UD-Q4_K_XL GGUF. Text chat needs only the weights. The download shares the startup provisioning controls and configured disk budget with speech. Select gemma-4-e4b-it-qat under AI Inference once the catalog reports Loaded.

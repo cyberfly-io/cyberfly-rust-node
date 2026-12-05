@@ -44,6 +44,8 @@ fn main() {
             .arg(format!("-DCMAKE_INSTALL_PREFIX={}", install_dir.display()))
             .arg("-DCMAKE_BUILD_TYPE=Release")
             .arg("-DBUILD_SHARED_LIBS=OFF")
+            .arg("-DGGML_NATIVE=OFF")
+            .arg("-DGGML_OPENMP=OFF")
             .arg("-DLLAMA_BUILD_TESTS=OFF")
             .arg("-DLLAMA_BUILD_EXAMPLES=OFF")
             .arg("-DLLAMA_BUILD_SERVER=OFF")

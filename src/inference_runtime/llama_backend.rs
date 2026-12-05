@@ -208,15 +208,15 @@ pub fn sanitize_gemma4_user_text(input: &str) -> String {
     input
         .replace("<bos>", "")
         .replace("<eos>", "")
-        .replace("<start_of_turn>", "<\\start_of_turn>")
-        .replace("<end_of_turn>", "<\\end_of_turn>")
+        .replace("<|turn>", "<\\|turn>")
+        .replace("<turn|>", "<turn\\|>")
         .replace("<|image|>", "<\\|image|>")
         .replace("<|audio|>", "<\\|audio|>")
         .replace("<tool_response>", "<\\tool_response>")
         .replace("</tool_response>", "<\\/tool_response>")
 }
 
-/// Format multi-turn messages using Gemma 4 turn tokens (`<start_of_turn>` / `<end_of_turn>`)
+/// Format multi-turn messages using Gemma 4 turn tokens (`<|turn>` / `<turn|>`)
 /// with optional system instructions, tool declarations, and multimodal `<|image|>` / `<|audio|>` markers.
 pub fn format_gemma4_prompt(
     messages: &[ChatMessage],
@@ -253,7 +253,7 @@ pub fn format_gemma4_prompt(
             ChatRole::Assistant => "model",
             ChatRole::System => unreachable!(),
         };
-        out.push_str("<start_of_turn>");
+        out.push_str("<|turn>");
         out.push_str(role_tag);
         out.push('\n');
 
@@ -283,16 +283,16 @@ pub fn format_gemma4_prompt(
         if msg.role == ChatRole::Tool {
             out.push_str("</tool_response>");
         }
-        out.push_str("<end_of_turn>\n");
+        out.push_str("<turn|>\n");
     }
 
     if !injected_system {
-        out.push_str("<start_of_turn>user\n");
+        out.push_str("<|turn>user\n");
         out.push_str(&merged_system);
-        out.push_str("<end_of_turn>\n");
+        out.push_str("<turn|>\n");
     }
 
-    out.push_str("<start_of_turn>model\n");
+    out.push_str("<|turn>model\n");
     out
 }
 
@@ -1141,8 +1141,13 @@ async fn run_llama_chat_blocking(
                 .tokenize(&prompt, false, true)
                 .map_err(|e| DbError::InternalError(e.to_string()))?;
             let n_tok = tokens.len() as u64;
-            ctx.decode_tokens(&tokens, 0, 0, true)
-                .map_err(|e| DbError::InternalError(e.to_string()))?;
+            if n_tok >= ctx_len as u64 {
+                return Err(DbError::InvalidData("Prompt exceeds chat context".into()));
+            }
+            for (index, batch) in tokens.chunks(512).enumerate() {
+                ctx.decode_tokens(batch, 0, (index * 512) as i32, true)
+                    .map_err(|e| DbError::InternalError(e.to_string()))?;
+            }
             (tokens.len() as i32, n_tok)
         };
 
@@ -1152,7 +1157,7 @@ async fn run_llama_chat_blocking(
         let mut completion_tokens = 0u64;
         let mut finish_reason = "length".to_string();
 
-        for _ in 0..sampling.max_tokens {
+        for _ in 0..sampling.max_tokens.min(ctx_len.saturating_sub(pos as u32)) {
             if cancel.is_cancelled() {
                 finish_reason = "cancelled".to_string();
                 break;
@@ -1250,8 +1255,8 @@ mod tests {
             },
         ];
         let prompt = format_gemma4_prompt(&msgs, &[], false);
-        assert!(prompt.starts_with("<bos><start_of_turn>user\nYou are concise."));
-        assert!(prompt.ends_with("<start_of_turn>model\n"));
+        assert!(prompt.starts_with("<bos><|turn>user\nYou are concise."));
+        assert!(prompt.ends_with("<|turn>model\n"));
 
         let reply = "Sure <tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Chennai\"}}</tool_call>";
         let (clean, calls) = parse_tool_calls(reply);

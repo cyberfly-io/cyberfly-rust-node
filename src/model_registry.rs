@@ -605,12 +605,12 @@ pub fn default_catalog() -> Vec<ModelManifest> {
     vec![
         ModelManifest {
             model_id: "gemma-4-e4b-it-qat".into(),
-            revision: "unsloth-ud-q4_k_xl".into(),
+            revision: "8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265".into(),
             quantization: "UD-Q4_K_XL".into(),
             target_platform: "desktop_server".into(),
             capabilities: ModelCapabilities {
                 model_id: "gemma-4-e4b-it-qat".into(),
-                revision: "unsloth-ud-q4_k_xl".into(),
+                revision: "8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265".into(),
                 family: ModelFamily::Llm,
                 backend: BackendKind::LlamaCpp,
                 supports_streaming: true,
@@ -636,9 +636,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
             files: vec![
                 ModelFileAsset {
                     relative_path: "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf".into(),
-                    download_url: "https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF/resolve/main/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf".into(),
+                    download_url: "https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF/resolve/8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf".into(),
                     size_bytes: gemma4_weights,
-                    sha256_hex: None,
+                    sha256_hex: Some("df0fd4ee07072c607c29a0a1cb4f98918426cca12f45a2776bdd6ee6d09a4de3".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -667,12 +667,12 @@ pub fn default_catalog() -> Vec<ModelManifest> {
             ],
             projector_compatibility: Some(CompatibilityConstraint {
                 required_architecture: Some("gemma4".into()),
-                required_parent_revision: Some("unsloth-ud-q4_k_xl".into()),
+                required_parent_revision: Some("8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265".into()),
                 notes: "Unsloth Gemma 4 E4B IT QAT multimodal projector".into(),
             }),
             speculative_compatibility: Some(CompatibilityConstraint {
                 required_architecture: Some("gemma4".into()),
-                required_parent_revision: Some("unsloth-ud-q4_k_xl".into()),
+                required_parent_revision: Some("8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265".into()),
                 notes: "Gemma 4 E4B MTP speculative asset; validate llama.cpp commit support before enabling".into(),
             }),
             publisher_pubkey_hex: None,

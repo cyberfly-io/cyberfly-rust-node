@@ -7,51 +7,65 @@ use anyhow::{ensure, Context, Result};
 use std::{sync::Arc, time::Duration};
 use tokio::io::AsyncWriteExt;
 
-const MODEL: &str = "supertonic-3";
-
 pub fn start(
     registry: Arc<ModelRegistry>,
     runtime: Arc<inference_runtime::InferenceRuntimeManager>,
     mut config: Config,
 ) {
-    if !cfg!(feature = "inference-onnx")
-        || !matches!(config.node.role, NodeRole::Hybrid | NodeRole::Inference)
+    if !matches!(config.node.role, NodeRole::Hybrid | NodeRole::Inference)
         || !config.inference.enabled
-        || !config.inference.tts.enabled
-        || !config.inference.tts.supertonic_enabled
         || config.security.require_signed_models
         || !config.inference.trusted_publishers.is_empty()
-        || (!config.inference.allowed_models.is_empty()
-            && !config.inference.allowed_models.iter().any(|id| id == MODEL))
         || std::env::var("CYBERFLY_AUTO_MODEL").as_deref() == Ok("off")
     {
         return;
     }
-    config.inference.allowed_models = vec![MODEL.into()];
+    let allowed = config.inference.allowed_models.clone();
+    let candidates = [
+        (
+            "supertonic-3",
+            cfg!(feature = "inference-onnx")
+                && config.inference.tts.enabled
+                && config.inference.tts.supertonic_enabled,
+        ),
+        (
+            "gemma-4-e4b-it-qat",
+            cfg!(feature = "inference-llamacpp") && config.inference.llama.enabled,
+        ),
+    ];
     tokio::spawn(async move {
-        match provision(registry.clone(), config.resources.max_disk_bytes).await {
-            Ok(true) => {
-                let loaded =
-                    inference_runtime::bootstrap_installed_backends(&registry, &runtime, &config)
-                        .await;
-                tracing::info!(model = MODEL, loaded, "Startup model provisioning finished");
+        for (model, enabled) in candidates {
+            if !enabled || (!allowed.is_empty() && !allowed.iter().any(|id| id == model)) {
+                continue;
             }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::error!(model = MODEL, %error, "Startup model provisioning failed")
+            match provision(registry.clone(), config.resources.max_disk_bytes, model).await {
+                Ok(true) => {
+                    config.inference.allowed_models = vec![model.into()];
+                    let loaded = inference_runtime::bootstrap_installed_backends(
+                        &registry, &runtime, &config,
+                    )
+                    .await;
+                    tracing::info!(model, loaded, "Startup model provisioning finished");
+                }
+                Ok(false) => {}
+                Err(error) => tracing::error!(model, %error, "Startup model provisioning failed"),
             }
         }
     });
 }
 
-async fn provision(registry: Arc<ModelRegistry>, quota: u64) -> Result<bool> {
-    if registry.get_installed(MODEL)?.is_some() {
+async fn provision(registry: Arc<ModelRegistry>, quota: u64, model: &str) -> Result<bool> {
+    if registry.get_installed(model)?.is_some() {
         return Ok(false);
     }
-    let manifest = default_catalog()
+    let mut manifest = default_catalog()
         .into_iter()
-        .find(|m| m.model_id == MODEL)
+        .find(|m| m.model_id == model)
         .context("Missing startup model manifest")?;
+    if model == "gemma-4-e4b-it-qat" {
+        manifest.files.retain(|asset| asset.required);
+        manifest.capabilities.supports_multimodal = false;
+    }
     let bytes: u64 = manifest.files.iter().map(|f| f.size_bytes).sum();
     let mut used = 0u64;
     for known in registry.list_manifests()? {

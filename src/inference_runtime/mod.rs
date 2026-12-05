@@ -550,7 +550,11 @@ pub async fn bootstrap_installed_backends(
             primary_file,
             aux_files,
             context_length: config.inference.llama.context_length,
-            threads: config.inference.llama.threads,
+            threads: if config.inference.llama.threads == 0 {
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(8) as u32)
+            } else {
+                config.inference.llama.threads
+            },
             gpu_layers: config.inference.llama.gpu_layers,
             use_gpu: config.inference.llama.gpu_layers > 0 || config.inference.ocr.use_vulkan,
         };
