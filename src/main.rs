@@ -344,15 +344,16 @@ async fn main() -> Result<()> {
         config.security.require_signed_models || !config.inference.trusted_publishers.is_empty(),
     )?);
     let runtime_manager = std::sync::Arc::new(inference_runtime::InferenceRuntimeManager::new());
-    let loaded_backends = inference_runtime::bootstrap_installed_backends(
-        &model_registry,
-        &runtime_manager,
-        &config,
-    )
-    .await;
-    tracing::info!(loaded_backends, "Initialized unified inference runtime backends from verified registry");
-
-    startup_model::start(model_registry.clone(), runtime_manager.clone(), config.clone());
+    {
+        let registry = model_registry.clone();
+        let runtime = runtime_manager.clone();
+        let settings = config.clone();
+        tokio::spawn(async move {
+            let loaded = inference_runtime::bootstrap_installed_backends(&registry, &runtime, &settings).await;
+            tracing::info!(loaded, "Initialized installed inference backends");
+            startup_model::start(registry, runtime, settings);
+        });
+    }
 
     let ram_budget = if config.resources.max_ram_bytes > 0 {
         config.resources.max_ram_bytes

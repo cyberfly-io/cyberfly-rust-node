@@ -523,6 +523,18 @@ pub async fn bootstrap_installed_backends(
             continue;
         };
 
+        if manifest.capabilities.family == ModelFamily::Llm {
+            let (_, available) = crate::hardware::detect_ram();
+            let mut budget = available.saturating_sub(config.resources.reserved_system_ram_bytes);
+            if config.resources.max_ram_bytes != 0 {
+                budget = budget.min(config.resources.max_ram_bytes);
+            }
+            let needed = manifest.hardware.min_ram_bytes.saturating_add(manifest.hardware.estimated_kv_bytes);
+            if budget < needed {
+                tracing::warn!(model = %manifest.model_id, budget, needed, "Deferring model load due to memory budget");
+                continue;
+            }
+        }
         let mut primary_file = installed.install_dir.clone();
         let mut aux_files = HashMap::new();
         for asset in &manifest.files {
