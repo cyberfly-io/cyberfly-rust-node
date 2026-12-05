@@ -487,12 +487,20 @@ impl ModelRegistry {
     }
 
     fn seed_builtin_catalog(&self) -> Result<(), DbError> {
-        let tree = self.db.open_tree(MANIFEST_TREE)?;
-        if !tree.is_empty() {
-            return Ok(());
-        }
         for manifest in default_catalog() {
-            self.store_manifest_unchecked(&manifest)?;
+            match self.get_manifest(&manifest.model_id)? {
+                None => self.store_manifest_unchecked(&manifest)?,
+                Some(mut existing) if existing.model_id == "supertonic-3"
+                    && existing.revision == manifest.revision
+                    && existing.signature_hex.is_none()
+                    && existing.publisher_pubkey_hex.is_none()
+                    && existing.hardware.min_cpu_cores == 2 => {
+                        // The same pinned ONNX model has been verified on a single-core host.
+                        existing.hardware.min_cpu_cores = manifest.hardware.min_cpu_cores;
+                        self.store_manifest_unchecked(&existing)?;
+                    }
+                Some(_) => {}
+            }
         }
         Ok(())
     }

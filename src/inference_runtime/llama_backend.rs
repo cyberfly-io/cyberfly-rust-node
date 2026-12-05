@@ -467,13 +467,14 @@ pub struct LlamaCppBackend {
 
 impl LlamaCppBackend {
     pub fn new(capabilities: ModelCapabilities, hardware: HardwareRequirements) -> Self {
+        let slots = if capabilities.model_id == "smollm2-135m-instruct" { 1 } else { 4 };
         Self {
             static_capabilities: capabilities.clone(),
             static_hardware: hardware.clone(),
             capabilities: RwLock::new(capabilities),
             hardware: RwLock::new(hardware),
             state: RwLock::new(None),
-            kv_slots: Arc::new(KvSlotAllocator::new(4)),
+            kv_slots: Arc::new(KvSlotAllocator::new(slots)),
             active_requests: Arc::new(AtomicU32::new(0)),
             total_completed: Arc::new(AtomicU64::new(0)),
             total_failed: Arc::new(AtomicU64::new(0)),
