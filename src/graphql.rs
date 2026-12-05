@@ -3559,8 +3559,6 @@ pub async fn create_server_with_security(
 
     let app = Router::new()
         .route("/", get(graphiql_handler))
-        .route("/health", get(health_check_handler))  // Simple health check (no deps)
-        .route("/ready", get(readiness_handler))      // Readiness check
         .route("/graphql", get(graphiql_handler).post(graphql_handler))
         .route("/ws", get(graphql_subscription_handler))
         .route("/playground", get(graphql_playground))
@@ -3576,18 +3574,6 @@ pub async fn create_server_with_security(
         .with_state(app_state);
 
     Ok(app)
-}
-
-/// Simple health check - returns immediately without touching any resources
-async fn health_check_handler() -> &'static str {
-    "OK"
-}
-
-/// Readiness check - verifies essential services are available
-async fn readiness_handler() -> impl IntoResponse {
-    // This could be extended to check storage, network, etc.
-    // For now, just confirm the server can handle requests
-    (axum::http::StatusCode::OK, "READY")
 }
 
 async fn graphql_handler(

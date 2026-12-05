@@ -414,3 +414,23 @@ fn test_security_idempotent_metering_isolation_and_strict_prod_validation() {
     let _ = ComputeRpcResponse::VmStatus { instance: None };
     let _ = ComputeRpcRequest::GetCapacity;
 }
+#[tokio::test]
+async fn legacy_shared_namespace_requires_admin_when_auth_is_enabled() {
+    use axum::{middleware, routing::get, Router};
+    let app = Router::new()
+        .route("/graphql", get(|| async { "ok" }))
+        .route_layer(middleware::from_fn_with_state(
+            (true, Arc::new(vec!["admin:test-admin".into(), "tenant:test-user".into()])),
+            cyberfly_rust_node::security::guard_legacy_routes,
+        ));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/graphql", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (key, status) in [(None, 401), (Some("test-user"), 403), (Some("test-admin"), 200)] {
+        let request = client.get(&url);
+        let request = match key { Some(key) => request.bearer_auth(key), None => request };
+        assert_eq!(request.send().await.unwrap().status().as_u16(), status);
+    }
+    server.abort();
+}

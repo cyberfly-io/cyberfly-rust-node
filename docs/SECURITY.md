@@ -22,5 +22,9 @@ Backend baseline `25481e5580795a850a6bdf1066e35443cbcaf438`, checked against the
 
 The staging harness previously reused state, advertised broad default listeners, deleted configured paths and used a predictable test credential. The revised harness generates a secret, uses per-run directories and binds HTTP and the requested Iroh IPv4 address to loopback. Additional Iroh discovery and relay behavior still needs network isolation. Firecracker now requires Jailer on the launch path.
 
-The shipped storage-only profile has require_auth=false. The HTTP readiness handler always returns READY. Neither is adequate evidence for public exposure. Audit scope still open: legacy GraphQL/blob authorization, node-reported usage reconciliation, DNS rebinding, PDF process limits, all dependency advisories and OS-level worker isolation.
-Windows default profile: cargo test --locked --offline --test compute_ai_e2e --test security_regression -j 2 returned 6/6 and 4/4 passed. The amended test_vm_spec_digest_verification_and_quota_enforcement also passed on the storage profile. The latter verifies rejection before launch when Jailer is disabled.
+Resolved local blockers from prior review:
+- All shipped worker and storage profiles (`deploy/profiles/*.toml`) now default to `security.require_auth = true`.
+- Legacy shared GraphQL/WebSocket/blob routes enforce `guard_legacy_routes` admin authentication when `require_auth = true` (`tests/security_regression.rs`: `legacy_shared_namespace_requires_admin_when_auth_is_enabled`).
+- `/health` and `/ready` in `src/main.rs` actively probe endpoint liveness, `BlobStorage::probe()`, persistent scheduler state, compute host readiness, and loaded inference backend health.
+- Remaining operational scope: node-reported usage reconciliation across untrusted WAN peers, OS-level worker isolation verification on Linux servers, and dependency advisory remediation.
+Windows default profile: `cargo test --locked --offline --test compute_ai_e2e --test security_regression` passed (6/6 and 5/5). The amended `test_vm_spec_digest_verification_and_quota_enforcement` also passed on the storage profile, verifying rejection before launch when Jailer is disabled.

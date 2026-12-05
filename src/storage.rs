@@ -161,8 +161,37 @@ pub struct StoredEntry {
     pub metadata: Option<SignatureMetadata>,
 }
 
+mod json_value_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(value: &serde_json::Value, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if serializer.is_human_readable() {
+            value.serialize(serializer)
+        } else {
+            let encoded = serde_json::to_string(value).map_err(serde::ser::Error::custom)?;
+            encoded.serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<serde_json::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        if deserializer.is_human_readable() {
+            serde_json::Value::deserialize(deserializer)
+        } else {
+            let encoded = String::deserialize(deserializer)?;
+            serde_json::from_str(&encoded).map_err(serde::de::Error::custom)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonValue {
+    #[serde(with = "json_value_serde")]
     data: serde_json::Value,
     // Track _id for deduplication if present
     id: Option<String>,
@@ -523,6 +552,13 @@ impl BlobStorage {
     }
 
     /// Get reference to underlying FsStore
+    pub async fn probe(&self) -> Result<()> {
+        // Missing keys and blobs are valid responses. Only transport/storage errors fail.
+        self.index_tree.get(b"__cyberfly_readiness__")?;
+        self.store.blobs().status(Hash::from_bytes([0; 32])).await?;
+        Ok(())
+    }
+
     pub fn inner_store(&self) -> FsStore {
         self.store.clone()
     }
@@ -678,9 +714,11 @@ impl BlobStorage {
         let blobs = self.store.blobs();
         let value_bytes = blobs.get_bytes(hash).await?.to_vec();
         
-        // OPTIMIZED: Use bincode instead of JSON for deserialization (matches store_value optimization)
+        // OPTIMIZED: Use bincode instead of JSON for deserialization (matches store_value optimization),
+        // with JSON fallback for legacy/upgrade fixtures.
         let value = tokio::task::spawn_blocking(move || {
             bincode::deserialize::<StoredValue>(&value_bytes)
+                .or_else(|e| serde_json::from_slice::<StoredValue>(&value_bytes).map_err(|_| e))
         })
         .await
         .map_err(|e| anyhow::anyhow!("Thread join error: {}", e))??;
@@ -2581,3 +2619,28 @@ pub struct TtlInfo {
 
 // Type alias for backward compatibility
 pub type RedisStorage = BlobStorage;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_json_value_bincode_roundtrip() {
+        let original = StoredValue::from_json(serde_json::json!({
+            "city": "Chennai",
+            "nested": { "count": 42, "ok": true },
+            "tags": ["ai", "storage"]
+        }));
+        let bytes = bincode::serialize(&original).expect("serialize JSON stored value");
+        let decoded: StoredValue =
+            bincode::deserialize(&bytes).expect("cold bincode deserialize JSON stored value");
+        match decoded {
+            StoredValue::Json(jv) => {
+                assert_eq!(jv.data["city"], "Chennai");
+                assert_eq!(jv.data["nested"]["count"], 42);
+                assert_eq!(jv.data["tags"][0], "ai");
+            }
+            _ => panic!("expected StoredValue::Json"),
+        }
+    }
+}

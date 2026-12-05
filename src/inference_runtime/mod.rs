@@ -392,6 +392,37 @@ pub trait InferenceBackend: Send + Sync {
     fn cancel_request(&self, request_id: &str) -> bool;
 }
 
+struct QueueDepthGuard;
+
+impl QueueDepthGuard {
+    fn enter() -> Self {
+        crate::metrics::RUNTIME_QUEUE_DEPTH.inc();
+        Self
+    }
+}
+
+impl Drop for QueueDepthGuard {
+    fn drop(&mut self) {
+        crate::metrics::RUNTIME_QUEUE_DEPTH.dec();
+    }
+}
+
+struct TrackedStream {
+    inner: InferenceStream,
+    _guard: QueueDepthGuard,
+}
+
+impl futures::Stream for TrackedStream {
+    type Item = Result<StreamChunk, DbError>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
 /// Registry coordinating loaded inference backends and active request cancellation.
 pub struct InferenceRuntimeManager {
     backends: RwLock<HashMap<String, Arc<dyn InferenceBackend>>>,
@@ -413,11 +444,18 @@ impl InferenceRuntimeManager {
     }
 
     pub async fn register_backend(&self, model_id: String, backend: Arc<dyn InferenceBackend>) {
-        self.backends.write().await.insert(model_id, backend);
+        let mut map = self.backends.write().await;
+        map.insert(model_id, backend);
+        crate::metrics::RUNTIME_LOADED_MODELS.set(map.len() as i64);
     }
 
     pub async fn unload_backend(&self, model_id: &str) -> Result<(), DbError> {
-        let removed = self.backends.write().await.remove(model_id);
+        let (removed, remaining) = {
+            let mut map = self.backends.write().await;
+            let removed = map.remove(model_id);
+            (removed, map.len() as i64)
+        };
+        crate::metrics::RUNTIME_LOADED_MODELS.set(remaining);
         if let Some(backend) = removed {
             backend.unload_model().await?;
         }
@@ -449,6 +487,7 @@ impl InferenceRuntimeManager {
             .await
             .ok_or_else(|| DbError::NotFound(format!("Model '{}' not loaded", request.model_id)))?;
 
+        let _queue_guard = QueueDepthGuard::enter();
         let req_id = request.request_id.clone();
         self.active_requests
             .write()
@@ -467,13 +506,18 @@ impl InferenceRuntimeManager {
             .await
             .ok_or_else(|| DbError::NotFound(format!("Model '{}' not loaded", request.model_id)))?;
 
+        let guard = QueueDepthGuard::enter();
         let req_id = request.request_id.clone();
         self.active_requests
             .write()
             .await
             .insert(req_id, request.cancel.clone());
 
-        backend.execute_stream(request).await
+        let stream = backend.execute_stream(request).await?;
+        Ok(Box::pin(TrackedStream {
+            inner: stream,
+            _guard: guard,
+        }))
     }
 
     /// Cancel an in-flight request by ID across registered handles and backends.

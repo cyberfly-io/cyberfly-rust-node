@@ -46,7 +46,7 @@ Candidate target topology: cyberfly.io marketing, docs.cyberfly.io documentation
 
 Build candidate: `JOBS=2 CYBERFLY_DEV_ROOT=$PWD/build-area bash scripts/build-linux-native.sh --release`. Require an isolated Linux account and an approved artifact inventory. Confirm the effective data path before upgrade: earlier binaries used ./data/iroh even when DATA_DIR or TOML selected another path. Set DATA_DIR to the absolute existing store before the first restart. Verify identity and inventory from a snapshot, keep per-release binaries separate from state.
 
-The template deploy/systemd/cyberfly-node@.service still targets a development checkout. Stage A requires an authorized staging destination, private credentials and measured limits. Stages B–E remain gated. No DNS, firewall, service restart, privileged operation or production command is approved by this report.
+The template `deploy/systemd/cyberfly-node@.service` targets standard FHS paths (`/usr/local/bin/cyberfly-rust-node`, `/etc/cyberfly/profiles/%i.toml`, `/etc/cyberfly/cyberfly.env`, `/var/lib/cyberfly`). Stage A requires an authorized staging destination, private credentials and measured limits. Stages B–E remain gated. No DNS, firewall, service restart, privileged operation or production command is approved by this report.
 
 ## Operations runbook
 
@@ -54,8 +54,8 @@ Backend baseline `25481e5580795a850a6bdf1066e35443cbcaf438`, checked against the
 
 Review the service account, effective unit and paths with `systemctl cat cyberfly-node@PROFILE` and `systemctl show cyberfly-node@PROFILE -p User -p MemoryMax -p CPUQuotaPerSecUSec`. Inspect listeners with `ss -lntu`, available storage with `df -h` and retention with `journalctl --disk-usage`.
 
-The current health handler returns OK and readiness returns READY without probing dependencies. Before admitting traffic, verify a signed test request, known blob download and database read after restart. Track queue depth, model health, VM count, storage growth, memory pressure and repeated worker exits privately. Dashboard provisioning and alert delivery are unverified.
-Import deploy/monitoring/dashboard.json with the private Prometheus datasource selected as default. Load deploy/monitoring/alerts.yml into Prometheus. Use job names cyberfly and cyberfly-host for the node and node_exporter. Verify scrape reachability and notification routing in staging. Current metrics are served on the relay HTTP listener. Bind RELAY_HTTP_BIND privately and verify reverse proxy path restrictions. Queue and loaded-model gauges still require instrumentation.
+The `/health` and `/ready` handlers actively probe Iroh endpoint liveness, `BlobStorage::probe()`, persistent scheduler trees, compute host readiness, and runtime backend health (`503 NOT READY` when unready). Before admitting traffic, verify a signed test request, known blob download and database read after restart. Track queue depth, model health, VM count, storage growth, memory pressure and repeated worker exits privately. Dashboard provisioning and alert delivery are unverified.
+Import deploy/monitoring/dashboard.json with the private Prometheus datasource selected as default. Load deploy/monitoring/alerts.yml into Prometheus. Use job names cyberfly and cyberfly-host for the node and node_exporter. Verify scrape reachability and notification routing in staging. Current metrics are served on the relay HTTP listener. Bind RELAY_HTTP_BIND privately and verify reverse proxy path restrictions. `cyberfly_runtime_queue_depth` (`QueueDepthGuard`) and `cyberfly_runtime_loaded_models` (`register_backend` / `unload_backend`) Prometheus gauges are instrumented in `src/metrics.rs` and `src/inference_runtime/mod.rs`.
 
 ## Rollback and state compatibility
 

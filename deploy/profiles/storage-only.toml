@@ -17,5 +17,5 @@ enabled = false
 enabled = false
 
 [security]
-require_auth = false
+require_auth = true
 rate_limit_rpm = 120
