@@ -735,7 +735,7 @@ impl InferenceBackend for LlamaCppBackend {
                     )
                     .await;
                     match run_res {
-                        Ok(()) => {
+                        Ok(_) => {
                             completed_ctr.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(_) => {
