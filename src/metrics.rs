@@ -327,6 +327,18 @@ lazy_static! {
         "cyberfly_compute_vms_active",
         "Current running isolated compute VMs"
     ).unwrap();
+
+    /// Number of loaded models currently registered in InferenceRuntimeManager
+    pub static ref RUNTIME_LOADED_MODELS: IntGauge = IntGauge::new(
+        "cyberfly_runtime_loaded_models",
+        "Number of loaded inference models registered in the runtime"
+    ).unwrap();
+
+    /// Current in-flight or queued requests inside InferenceRuntimeManager
+    pub static ref RUNTIME_QUEUE_DEPTH: IntGauge = IntGauge::new(
+        "cyberfly_runtime_queue_depth",
+        "Current queued or in-flight inference runtime requests"
+    ).unwrap();
 }
 
 /// Initialize metrics registry
@@ -403,6 +415,8 @@ pub fn init_metrics() {
     REGISTRY.register(Box::new(DISTRIBUTED_LEASES_ACTIVE.clone())).unwrap();
     REGISTRY.register(Box::new(DISTRIBUTED_ADVERTISED_PEERS.clone())).unwrap();
     REGISTRY.register(Box::new(COMPUTE_VMS_ACTIVE.clone())).unwrap();
+    REGISTRY.register(Box::new(RUNTIME_LOADED_MODELS.clone())).unwrap();
+    REGISTRY.register(Box::new(RUNTIME_QUEUE_DEPTH.clone())).unwrap();
     
     tracing::info!("Metrics registry initialized with {} collectors", REGISTRY.gather().len());
 }

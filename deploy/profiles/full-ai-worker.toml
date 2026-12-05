@@ -35,3 +35,6 @@ supertonic_enabled = true
 
 [compute]
 enabled = false
+
+[security]
+require_auth = true

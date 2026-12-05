@@ -120,6 +120,7 @@ type MutationRoot {
 }
 
 type NodeInfo {
+	buildCommit: String
 	nodeId: String!
 	peerId: String!
 	health: String!

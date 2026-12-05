@@ -5,21 +5,19 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=cyberfly-dev
-Group=cyberfly-dev
-WorkingDirectory=/opt/cyberfly-dev/src/cyberfly-rust-node
-Environment=CYBERFLY_CONFIG=/opt/cyberfly-dev/src/cyberfly-rust-node/deploy/profiles/%i.toml
-ExecStart=/opt/cyberfly-dev/src/cyberfly-rust-node/target/release/cyberfly-rust-node
-Environment=API_HOST=127.0.0.1
-Environment=RELAY_HTTP_BIND=127.0.0.1:31002
-EnvironmentFile=-/etc/cyberfly/%i.env
-UMask=0077
-CPUQuota=200%
-MemoryMax=4G
-TasksMax=256
+User=cyberfly
+Group=cyberfly
+WorkingDirectory=/var/lib/cyberfly
+EnvironmentFile=-/etc/cyberfly/cyberfly.env
+Environment=CYBERFLY_CONFIG=/etc/cyberfly/profiles/%i.toml
+Environment=DATA_DIR=/var/lib/cyberfly/iroh
+ExecStart=/usr/local/bin/cyberfly-rust-node
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cyberfly
 LimitNOFILE=65536
 
 [Install]

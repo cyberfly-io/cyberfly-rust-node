@@ -83,41 +83,48 @@ async fn main() -> anyhow::Result<()> {
             use_gpu: false,
         })
         .await?;
-    let response = engine
-        .execute(RuntimeRequest {
-            request_id: "acceptance".into(),
-            model_id: model.model_id,
-            cancel: Default::default(),
-            input: InferenceInput::Tts {
-                text: "Hello Chennai".into(),
-                language: "en".into(),
-                voice: "satvik".into(),
-                speed: 1.0,
-                format: AudioOutputFormat::Wav,
-                stream: false,
-                seed: Some(1),
-                total_steps: None,
-            },
-        })
-        .await?;
-    if let InferenceOutput::TtsAudio {
-        audio_bytes,
-        sample_rate_hz,
-        duration_ms,
-        ..
-    } = response.output
-    {
-        anyhow::ensure!(
-            audio_bytes.starts_with(b"RIFF") && duration_ms > 0 && sample_rate_hz == 24000
-        );
-        println!(
-            "{} Hz, {} ms, {} bytes",
+    for run in ["first", "warm"] {
+        let started = std::time::Instant::now();
+        let response = engine
+            .execute(RuntimeRequest {
+                request_id: "acceptance".into(),
+                model_id: model.model_id.clone(),
+                cancel: Default::default(),
+                input: InferenceInput::Tts {
+                    text: std::env::var("MITHI_TEXT").unwrap_or_else(|_| "Hello Chennai".into()),
+                    language: std::env::var("MITHI_LANG").unwrap_or_else(|_| "en".into()),
+                    voice: std::env::var("MITHI_VOICE").unwrap_or_else(|_| "satvik".into()),
+                    speed: 1.0,
+                    format: AudioOutputFormat::Wav,
+                    stream: false,
+                    seed: Some(1),
+                    total_steps: None,
+                },
+            })
+            .await?;
+        if let InferenceOutput::TtsAudio {
+            audio_bytes,
             sample_rate_hz,
             duration_ms,
-            audio_bytes.len()
-        );
-    } else {
-        anyhow::bail!("Expected audio");
+            ..
+        } = response.output
+        {
+            anyhow::ensure!(
+                audio_bytes.starts_with(b"RIFF") && duration_ms > 0 && sample_rate_hz == 24000
+            );
+            if let Some(path) = std::env::var_os("MITHI_OUTPUT_WAV") {
+                std::fs::write(path, &audio_bytes)?;
+            }
+            println!("{} inference_ms={}", run, started.elapsed().as_millis());
+            println!(
+                "{} Hz, {} ms, {} bytes",
+                sample_rate_hz,
+                duration_ms,
+                audio_bytes.len()
+            );
+        } else {
+            anyhow::bail!("Expected audio");
+        }
     }
     Ok(())
 }

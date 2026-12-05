@@ -15,6 +15,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LLAMA_LIB_DIR");
     println!("cargo:rerun-if-env-changed=LLAMA_CPP_DIR");
     println!("cargo:rerun-if-env-changed=CYBERFLY_LLAMA_STATIC");
+    println!("cargo:rerun-if-env-changed=CYBERFLY_LLAMA_GNU_OPENMP");
     println!("cargo:rustc-env=CYBERFLY_LLAMA_PINNED_COMMIT={}", PINNED_LLAMA_COMMIT);
 
     if let Ok(lib_dir) = env::var("LLAMA_LIB_DIR") {
@@ -114,6 +115,9 @@ fn emit_link_libs() {
         println!("cargo:rustc-link-lib=mtmd");
     }
     if cfg!(target_os = "linux") {
+        if static_mode && env::var_os("CYBERFLY_LLAMA_GNU_OPENMP").is_some() {
+            println!("cargo:rustc-link-lib=gomp");
+        }
         println!("cargo:rustc-link-lib=stdc++");
     } else if cfg!(target_os = "macos") {
         println!("cargo:rustc-link-lib=c++");

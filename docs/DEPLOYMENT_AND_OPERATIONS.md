@@ -37,3 +37,38 @@ See [cyberfly.toml.example](../cyberfly.toml.example) and ready-to-use role prof
 - **Mobile & Desktop App (`cyberfly-waft`)**: Replaces the retired Flutter `mobile-node` app with a unified pure-Rust cross-platform client (`cyberfly-io/cyberfly-waft`, Waft 0.18.2 + `iroh 1.6`), selecting LiteRT-LM (`gemma-4-E2B-it-litert-lm` / `embeddinggemma-2-text-270m`) on mobile (Android/iOS) and **Gemma 4 E4B (`gemma-4-e4b-it-qat` / `embeddinggemma-2`)** on desktop targets (`crates/cyberfly-node/src/inference.rs`).
 
 Expose UDP/QUIC port `31001` (`iroh-blobs`, `iroh-gossip`, `/cyberfly/compute/1`) and front HTTP `31003` with TLS + `security.require_auth = true`.
+
+## Deployment preflight
+
+Backend baseline `25481e5580795a850a6bdf1066e35443cbcaf438`, checked against the remote feature ref on 2026-12-04. Results include the feature-branch changes accompanying this report.
+
+Candidate target topology: cyberfly.io marketing, docs.cyberfly.io documentation, console.cyberfly.io console, api.cyberfly.io gateway and network.cyberfly.io explorer. Workers, VM sockets, metrics and databases stay private. A resolver check returned addresses for the apex, docs and api. Console and network did not resolve from this workstation. Preserve existing API routing.
+
+Build candidate: `JOBS=2 CYBERFLY_DEV_ROOT=$PWD/build-area bash scripts/build-linux-native.sh --release`. Require an isolated Linux account and an approved artifact inventory. Confirm the effective data path before upgrade: earlier binaries used ./data/iroh even when DATA_DIR or TOML selected another path. Set DATA_DIR to the absolute existing store before the first restart. Verify identity and inventory from a snapshot, keep per-release binaries separate from state.
+
+The template `deploy/systemd/cyberfly-node@.service` targets standard FHS paths (`/usr/local/bin/cyberfly-rust-node`, `/etc/cyberfly/profiles/%i.toml`, `/etc/cyberfly/cyberfly.env`, `/var/lib/cyberfly`). Stage A requires an authorized staging destination, private credentials and measured limits. Stages B–E remain gated. No DNS, firewall, service restart, privileged operation or production command is approved by this report.
+
+## Operations runbook
+
+Backend baseline `25481e5580795a850a6bdf1066e35443cbcaf438`, checked against the remote feature ref on 2026-12-04. Results include the feature-branch changes accompanying this report.
+
+Review the service account, effective unit and paths with `systemctl cat cyberfly-node@PROFILE` and `systemctl show cyberfly-node@PROFILE -p User -p MemoryMax -p CPUQuotaPerSecUSec`. Inspect listeners with `ss -lntu`, available storage with `df -h` and retention with `journalctl --disk-usage`.
+
+The `/health` and `/ready` handlers actively probe Iroh endpoint liveness, `BlobStorage::probe()`, persistent scheduler trees, compute host readiness, and runtime backend health (`503 NOT READY` when unready). Before admitting traffic, verify a signed test request, known blob download and database read after restart. Track queue depth, model health, VM count, storage growth, memory pressure and repeated worker exits privately. Dashboard provisioning and alert delivery are unverified.
+Import deploy/monitoring/dashboard.json with the private Prometheus datasource selected as default. Load deploy/monitoring/alerts.yml into Prometheus. Use job names cyberfly and cyberfly-host for the node and node_exporter. Verify scrape reachability and notification routing in staging. Current metrics are served on the relay HTTP listener. Bind RELAY_HTTP_BIND privately and verify reverse proxy path restrictions. `cyberfly_runtime_queue_depth` (`QueueDepthGuard`) and `cyberfly_runtime_loaded_models` (`register_backend` / `unload_backend`) Prometheus gauges are instrumented in `src/metrics.rs` and `src/inference_runtime/mod.rs`.
+
+## Rollback and state compatibility
+
+Backend baseline `25481e5580795a850a6bdf1066e35443cbcaf438`, checked against the remote feature ref on 2026-12-04. Results include the feature-branch changes accompanying this report.
+
+Record active release, configuration, model revisions, image digests, identity and data paths before staging. Retain the previous binary, assets and proxy configuration. Test rollback in an isolated copy of a consistent snapshot. Confirm the old binary can reopen the post-upgrade schema, find the same identity, read existing blobs and verify signed CRDT and usage records. If schema compatibility fails, retain the live data and reconcile writes before any snapshot restoration.
+
+Keep previous model directories and guest images until their leases drain. Revert website assets as a versioned set and test legacy routes. Plane-specific recovery times and rollback with existing user data remain unmeasured.
+
+## Offline backup and recovery
+
+Backend baseline `25481e5580795a850a6bdf1066e35443cbcaf438`, checked against the remote feature ref on 2026-12-04. Results include the feature-branch changes accompanying this report.
+
+Tested scripts/backup-offline.sh and scripts/restore-offline.sh with a fresh GnuPG recipient, temporary private keyring and isolated configuration fixture. The command sequence encrypted the snapshot, decrypted to a fresh directory and ran cmp. Output: `Encrypted offline archive restore: byte comparison passed`.
+
+The source must be a quiesced snapshot. Include identity, Iroh store, Sled, CRDT metadata, model registry, usage ledger, configuration and VM workspaces from the same recovery point. The GPG private key belongs outside the backup. Full service reopen and replay on restored application data, off-host retention, RTO and RPO are unverified.

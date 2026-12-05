@@ -671,7 +671,7 @@ mod tests {
 
 ## See Also
 
-- [GRAPHQL_EXAMPLES.md](../GRAPHQL_EXAMPLES.md) - GraphQL query examples
+- [GraphQL query mapping](../client-sdk/GRAPHQL_QUERY_MAPPING.md) - GraphQL query examples
 - [GET_ALL_STREAM.md](GET_ALL_STREAM.md) - getAllStream feature documentation
 - [Storage Implementation](../src/storage.rs) - Storage layer code
 - [Filter Implementation](../src/filters.rs) - Filter module code

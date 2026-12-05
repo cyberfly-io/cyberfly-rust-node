@@ -224,7 +224,7 @@ regex = "1.10"  # For pattern matching in scan_keys
 
 #### New Documentation Files
 
-1. **GRAPHQL_EXAMPLES.md** - Comprehensive GraphQL query examples
+1. **../client-sdk/GRAPHQL_QUERY_MAPPING.md** - Comprehensive GraphQL query examples
    - Stream queries (getAllStream, getStream, filterStream, getStreamLength)
    - Other data type queries
    - Mutation examples

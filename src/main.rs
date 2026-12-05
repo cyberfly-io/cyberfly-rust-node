@@ -88,11 +88,12 @@ async fn main() -> Result<()> {
         if let Ok(cfg) = config::Config::load() {
             let worker_data_dir = std::path::PathBuf::from(&cfg.node.data_dir);
             if let Ok(sled_db) = sled::open(worker_data_dir.join("runtime_worker_sled")) {
-                if let Ok(reg) = model_registry::ModelRegistry::open(
+                if let Ok(reg) = model_registry::ModelRegistry::open_with_policy(
                     sled_db,
                     worker_data_dir.join("models"),
                     cfg.resources.max_disk_bytes,
                     cfg.inference.trusted_publishers.clone(),
+                    cfg.security.require_signed_models || !cfg.inference.trusted_publishers.is_empty(),
                 ) {
                     let _ = inference_runtime::bootstrap_installed_backends(&reg, &rt, &cfg).await;
                 }
@@ -1084,7 +1085,50 @@ async fn main() -> Result<()> {
     tracing::info!("📊 GraphQL Playground: http://{}:{}/", api_public_ip, config.api_port);
     tracing::info!("🧠 OpenAI & CyberFly Compute REST API: http://{}:{}/v1/models", api_public_ip, config.api_port);
 
-    let full_app = graphql_server.merge(api_v1::v1_router(v1_state));
+    let legacy = graphql_server.route_layer(axum::middleware::from_fn_with_state(
+        (config.security.require_auth, Arc::new(config.security.api_keys.clone())),
+        security::guard_legacy_routes,
+    ));
+    let probe_storage = storage.clone();
+    let probe_endpoint = endpoint.clone();
+    let core_health = move || {
+        let storage = probe_storage.clone();
+        let endpoint = probe_endpoint.clone();
+        async move {
+            !endpoint.is_closed() && matches!(tokio::time::timeout(
+                std::time::Duration::from_secs(3), storage.probe()
+            ).await, Ok(Ok(())))
+        }
+    };
+    let live = core_health.clone();
+    let state = v1_state.clone();
+    let ai_required = config.inference.enabled;
+    let compute_required = config.compute.enabled;
+    let probes = Router::new()
+        .route("/health", get(move || {
+            let live = live.clone();
+            async move { if live().await { (axum::http::StatusCode::OK, "OK") }
+                else { (axum::http::StatusCode::SERVICE_UNAVAILABLE, "UNHEALTHY") } }
+        }))
+        .route("/ready", get(move || {
+            let core = core_health.clone();
+            let state = state.clone();
+            async move {
+                let ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    if !core().await { return false; }
+                    if compute_required && !state.compute_vm.host_ready() { return false; }
+                    if !state.scheduler.persistent_state_ready() || state.registry.list_manifests().is_err() { return false; }
+                    if ai_required {
+                        let health = state.runtime.health_snapshot().await;
+                        if health.is_empty() || health.iter().any(|h| h.state != inference_runtime::BackendHealthState::Healthy) { return false; }
+                    }
+                    true
+                }).await.unwrap_or(false);
+                if ready { (axum::http::StatusCode::OK, "READY") }
+                else { (axum::http::StatusCode::SERVICE_UNAVAILABLE, "NOT READY") }
+            }
+        }));
+    let full_app = legacy.merge(api_v1::v1_router(v1_state)).merge(probes);
     axum::serve(listener, full_app.into_make_service()).await?;
 
     Ok(())
