@@ -843,6 +843,26 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
                 detected.push((*name).to_string());
             }
         }
+        const IMPLIES: &[(&str, &str)] = &[
+            ("woocommerce", "wordpress"),
+            ("wordfence", "wordpress"),
+            ("nextjs", "react"),
+            ("gatsby", "react"),
+            ("remix", "react"),
+            ("nuxtjs", "vue"),
+            ("livewire", "laravel"),
+            ("shopify-inbox", "shopify"),
+        ];
+        let mut implied_additions: Vec<String> = Vec::new();
+        for (child, parent) in IMPLIES {
+            if detected.iter().any(|t| t == child)
+                && !detected.iter().any(|t| t == parent)
+                && !implied_additions.iter().any(|t| t == parent)
+            {
+                implied_additions.push((*parent).to_string());
+            }
+        }
+        detected.extend(implied_additions);
         for (prov, kind, re) in &pats.chat_widgets {
             if re.is_match(&blob) {
                 chat_kinds.insert((*kind).to_string());
