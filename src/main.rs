@@ -1,6 +1,7 @@
 mod api_v1;
 mod compute;
 mod config;
+mod crawl_worker;
 mod startup_model;
 mod crdt;
 mod crypto;
@@ -614,7 +615,14 @@ async fn main() -> Result<()> {
     network.attach_inference_scheduler(inference_scheduler.clone());
     // Attach decentralized compute & inference capability directory + local signed beacon
     network.attach_distributed_scheduler(dist_scheduler.clone(), local_compute_ad.clone());
-    tracing::info!("InferenceScheduler attached to network for job routing");
+    // Attach Qefro Intel distributed crawl mesh over Iroh Gossip
+    let crawl_signing_key = std::sync::Arc::new(ed25519_dalek::SigningKey::from_bytes(
+        &secret_key_clone.to_bytes(),
+    ));
+    let (crawl_mesh, crawl_jobs_rx, crawl_results_rx) =
+        crawl_worker::init_crawl_mesh(crawl_signing_key);
+    network.attach_crawl_mesh(crawl_mesh, crawl_jobs_rx, crawl_results_rx);
+    tracing::info!("InferenceScheduler + Iroh Gossip Crawl Mesh attached to network");
 
     // Create channel for worker to send results for gossip broadcast
     let (inference_result_tx, mut inference_result_rx) = tokio::sync::mpsc::unbounded_channel::<inference::InferenceResult>();

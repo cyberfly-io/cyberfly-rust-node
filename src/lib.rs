@@ -1,6 +1,7 @@
 pub mod api_v1;
 pub mod compute;
 pub mod config;
+pub mod crawl_worker;
 pub mod crdt;
 pub mod crypto;
 pub mod distributed_scheduler;

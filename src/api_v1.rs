@@ -394,6 +394,10 @@ pub fn v1_router(state: ApiV1State) -> Router {
             "/v1/compute/instances/{id}",
             get(get_vm_instance_handler).delete(stop_vm_instance_handler),
         )
+        .route("/v1/crawl/publish", post(crate::crawl_worker::crawl_publish_handler))
+        .route("/v1/crawl/results/{task_id}", get(crate::crawl_worker::crawl_result_handler))
+        .route("/v1/crawl/status", get(crate::crawl_worker::crawl_status_handler))
+        .route("/v1/crawl/task", post(crate::crawl_worker::crawl_task_handler))
         .layer(DefaultBodyLimit::max(body_cap))
         .with_state(state)
 }
