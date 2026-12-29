@@ -766,7 +766,7 @@ pub async fn execute_signed_task(
         .await;
 
     let node_pk = hex::encode(signing_key.verifying_key().to_bytes());
-    let ts = Utc::now().timestamp();
+    let ts = Utc::now().timestamp_millis();
     let summary = results
         .iter()
         .map(|r| format!("{}:{}:{}", r.audit.hostname, r.audit.state, r.audit.status_code))
@@ -856,7 +856,7 @@ impl CrawlMeshState {
                     // Broadcast our signed TaskClaim over iroh-gossip
                     mesh.claimed_tasks
                         .insert(task.task_id.clone(), mesh.node_pubkey.clone());
-                    let ts = Utc::now().timestamp();
+                    let ts = Utc::now().timestamp_millis();
                     let claim_msg = format!("gossip_claim|{}|{}|{ts}", task.task_id, mesh.node_pubkey);
                     let claim_sig = hex::encode(mesh.signing_key.sign(claim_msg.as_bytes()).to_bytes());
                     if let Ok(bytes) = serde_json::to_vec(&CrawlJobGossip::TaskClaim {
