@@ -1262,6 +1262,7 @@ dependencies = [
  "cyberfly-llama-sys",
  "dashmap",
  "ed25519-dalek 3.0.0",
+ "fs2",
  "futures",
  "hex",
  "hound",

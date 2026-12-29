@@ -1,0 +1,1082 @@
+//! Qefro Intel Distributed Crawl Mesh over Iroh Gossip for CyberFly Nodes.
+//!
+//! Architecture & Security:
+//! - Subscribes every CyberFly node to two dedicated Iroh Gossip topics:
+//!   1. `cyberfly-crawl-jobs-v1-00000000!`    (`TaskOffer` signed by whitelisted Qefro Intel key, and `TaskClaim` from free nodes)
+//!   2. `cyberfly-crawl-results-v1-00000!`   (`SubmitTaskBody` signed by whichever free node executed the crawl)
+//! - Whitelists ONLY Qefro Intel's Ed25519 coordinator public key (`DEFAULT_QEFRO_COORDINATOR_PUBKEY`
+//!   or `CYBERFLY_CRAWL_COORDINATOR_PUBKEYS`). Any non-whitelisted or invalidly signed task is dropped.
+//! - Free-node gossip election: busy nodes skip offers; free nodes stagger by deterministic jitter,
+//!   broadcast a signed `TaskClaim`, tie-break deterministically, and only ONE free node crawls each task.
+//! - Strict SSRF protection on both crawl targets and callback URLs (blocks IP literals, localhost,
+//!   RFC1918, CGNAT, cloud metadata, and IPv6 loopback/ULA/link-local).
+//! - Winning node broadcasts its Ed25519-signed `SubmitTaskBody` back over `cyberfly-crawl-results-v1`
+//!   (and delivers directly to `task.callback_url` if set; gateway nodes also relay gossiped results).
+
+use crate::api_v1::ApiV1State;
+use crate::crypto::{validate_timestamp, verify_signature};
+use axum::{
+    body::Bytes,
+    extract::{Path, State},
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
+use chrono::Utc;
+use dashmap::DashMap;
+use ed25519_dalek::{Signer, SigningKey};
+use futures::stream::{self, StreamExt};
+use regex::Regex;
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, UPGRADE_INSECURE_REQUESTS, USER_AGENT,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashSet};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+pub const CYBERFLY_CRAWL_JOBS_TOPIC_BYTES: [u8; 32] = *b"cyberfly-crawl-jobs-v1-00000000!";
+pub const CYBERFLY_CRAWL_RESULTS_TOPIC_BYTES: [u8; 32] = *b"cyberfly-crawl-results-v1-00000!";
+
+pub const DEFAULT_QEFRO_COORDINATOR_PUBKEY: &str =
+    "7c54faeb1bc295730a4a38c598fbb6c6bf5352fe3f2403d389bc5851d077fe9a";
+
+const MULTI_PART_TLDS: &[&str] = &[
+    "co.uk", "org.uk", "com.au", "co.jp", "co.in", "com.br", "com.cn", "com.sg",
+    "co.nz", "co.za", "com.mx", "com.tr", "com.ar", "co.id", "com.my", "com.ph",
+    "com.vn", "co.kr", "com.ua", "com.pl", "com.es", "co.il", "com.ng", "com.pk",
+];
+
+const IGNORED_EMAIL_DOMAINS: &[&str] = &[
+    "example.com", "sentry.io", "wixpress.com", "w3.org", "schema.org",
+    "googleusercontent.com", "gstatic.com", "googleapis.com",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrawlHostTarget {
+    pub hostname: String,
+    pub detections: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedCrawlTask {
+    pub task_id: String,
+    pub coordinator_pubkey: String,
+    pub timestamp: i64,
+    pub hosts: Vec<CrawlHostTarget>,
+    #[serde(default)]
+    pub callback_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushTaskEnvelope {
+    pub task: SignedCrawlTask,
+    pub coordinator_signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CrawlJobGossip {
+    TaskOffer {
+        task: SignedCrawlTask,
+        coordinator_signature: String,
+    },
+    TaskClaim {
+        task_id: String,
+        node_pubkey: String,
+        timestamp: i64,
+        signature: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpiredDomainRow {
+    pub root_domain: String,
+    pub tld: String,
+    pub detections_2018: i64,
+    pub dns_status: i64,
+    pub ns_count: i64,
+    pub rdap_status: i64,
+    pub verdict: String,
+    pub checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveAuditRow {
+    pub hostname: String,
+    pub tech_2018: String,
+    pub detections_2018: i64,
+    pub status_code: i64,
+    pub final_url: String,
+    pub is_https: i64,
+    pub ttfb_ms: i64,
+    pub title: String,
+    pub generator: String,
+    pub detected_techs: String,
+    pub emails: String,
+    pub contact_links: String,
+    pub issues: String,
+    pub state: String,
+    pub error: String,
+    pub scanned_at: String,
+    pub has_chat_widget: Option<String>,
+    pub chat_kinds: Option<String>,
+    pub chat_providers: Option<String>,
+    pub widget_evidence: Option<String>,
+    pub email_source: Option<String>,
+    pub whatsapp_phone: Option<String>,
+    pub ad_pixels: Option<String>,
+    pub social_links: Option<String>,
+    pub expired_check: Option<ExpiredDomainRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeCrawlResult {
+    pub audit: LiveAuditRow,
+    pub resolved_ips: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitTaskBody {
+    pub task_id: String,
+    pub node_pubkey: String,
+    pub timestamp: i64,
+    pub results: Vec<NodeCrawlResult>,
+    pub signature: String,
+}
+
+pub struct CrawlMeshState {
+    pub signing_key: Arc<SigningKey>,
+    pub node_pubkey: String,
+    pub active_tasks: AtomicUsize,
+    pub max_concurrent_tasks: usize,
+    pub completed_tasks: AtomicU64,
+    pub claimed_tasks: DashMap<String, String>,
+    pub results_cache: DashMap<String, SubmitTaskBody>,
+    pub published_callbacks: DashMap<String, String>,
+    pub jobs_outbound_tx: mpsc::UnboundedSender<Bytes>,
+    pub results_outbound_tx: mpsc::UnboundedSender<Bytes>,
+    http_client: reqwest::Client,
+}
+
+static GLOBAL_CRAWL_MESH: OnceLock<Arc<CrawlMeshState>> = OnceLock::new();
+
+pub fn global_crawl_mesh() -> Option<Arc<CrawlMeshState>> {
+    GLOBAL_CRAWL_MESH.get().cloned()
+}
+
+/// Create the shared `CrawlMeshState` and the outbound receivers that `IrohNetwork::run`
+/// drains into the two Iroh Gossip topics (`cyberfly-crawl-jobs-v1`, `cyberfly-crawl-results-v1`).
+pub fn init_crawl_mesh(
+    signing_key: Arc<SigningKey>,
+) -> (
+    Arc<CrawlMeshState>,
+    mpsc::UnboundedReceiver<Bytes>,
+    mpsc::UnboundedReceiver<Bytes>,
+) {
+    let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
+    let (results_tx, results_rx) = mpsc::unbounded_channel();
+    let node_pubkey = hex::encode(signing_key.verifying_key().to_bytes());
+    let max_concurrent_tasks = std::env::var("CYBERFLY_CRAWL_MAX_TASKS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+        .clamp(1, 4);
+
+    let mesh = Arc::new(CrawlMeshState {
+        signing_key,
+        node_pubkey,
+        active_tasks: AtomicUsize::new(0),
+        max_concurrent_tasks,
+        completed_tasks: AtomicU64::new(0),
+        claimed_tasks: DashMap::new(),
+        results_cache: DashMap::new(),
+        published_callbacks: DashMap::new(),
+        jobs_outbound_tx: jobs_tx,
+        results_outbound_tx: results_tx,
+        http_client: build_http_client(),
+    });
+    let _ = GLOBAL_CRAWL_MESH.set(mesh.clone());
+    (mesh, jobs_rx, results_rx)
+}
+
+struct ActiveTaskGuard {
+    mesh: Arc<CrawlMeshState>,
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        self.mesh.active_tasks.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct CrawlPatterns {
+    title: Regex,
+    generator: Regex,
+    email: Regex,
+    parked: Regex,
+    waf: Regex,
+    techs: Vec<(&'static str, Regex)>,
+    chat_widgets: Vec<(&'static str, &'static str, Regex)>,
+    ad_pixels: Vec<(&'static str, Regex)>,
+    whatsapp_phone: Regex,
+    social_links: Regex,
+}
+
+fn patterns() -> &'static CrawlPatterns {
+    static PATS: OnceLock<CrawlPatterns> = OnceLock::new();
+    PATS.get_or_init(|| CrawlPatterns {
+        title: Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap(),
+        generator: Regex::new(r#"(?i)<meta[^>]+name=["']generator["'][^>]+content=["']([^"']+)["']"#).unwrap(),
+        email: Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,10}").unwrap(),
+        parked: Regex::new(r"(?i)domain\s+(?:is\s+)?for\s+sale|buy\s+this\s+domain|sedoparking|afternic|dan\.com|hugedomains|bodis\.com|parkingcrew").unwrap(),
+        waf: Regex::new(r"(?i)cf-mitigated:\s*challenge|just a moment\.\.\.|attention required!|checking your browser|datadome|perimeterx|incapsula|akamai").unwrap(),
+        techs: vec![
+            ("shopify", Regex::new(r"(?i)cdn\.shopify\.com|x-shopid|x-shopify-stage|Shopify\.theme").unwrap()),
+            ("woocommerce", Regex::new(r"(?i)woocommerce|/wp-content/plugins/woocommerce").unwrap()),
+            ("wordpress", Regex::new(r#"(?i)/wp-content/|/wp-includes/|content=["']WordPress"#).unwrap()),
+            ("magento", Regex::new(r"(?i)Mage\.Cookies|/static/version\d+/frontend|x-magento-|magento").unwrap()),
+            ("prestashop", Regex::new(r"(?i)prestashop|/modules/ps_").unwrap()),
+            ("opencart", Regex::new(r"(?i)catalog/view/theme|route=common/home|opencart").unwrap()),
+            ("drupal", Regex::new(r"(?i)Drupal\.settings|/sites/default/files|X-Generator:\s*Drupal").unwrap()),
+            ("webflow", Regex::new(r#"(?i)website-files\.com|data-wf-site|content=["']Webflow"#).unwrap()),
+            ("wix", Regex::new(r"(?i)static\.wixstatic\.com|X-Wix-Request-Id").unwrap()),
+            ("squarespace", Regex::new(r"(?i)static1\.squarespace\.com|squarespace-cdn\.com").unwrap()),
+            ("bigcommerce", Regex::new(r"(?i)cdn\d+\.bigcommerce\.com|bigcommerce").unwrap()),
+            ("nextjs", Regex::new(r"(?i)__NEXT_DATA__|/_next/static/").unwrap()),
+            ("cloudflare", Regex::new(r"(?i)server:\s*cloudflare|cf-ray:").unwrap()),
+            ("ga4", Regex::new(r"(?i)G-[A-Z0-9]{8,12}|googletagmanager\.com/gtag/js").unwrap()),
+            ("legacy-ua", Regex::new(r"(?i)UA-\d{4,10}-\d{1,4}|google-analytics\.com/analytics\.js").unwrap()),
+        ],
+        chat_widgets: vec![
+            ("tawk.to", "live_chat", Regex::new(r"(?i)embed\.tawk\.to").unwrap()),
+            ("zendesk", "live_chat", Regex::new(r"(?i)static\.zdassets\.com|v2\.zopim\.com").unwrap()),
+            ("freshchat", "live_chat", Regex::new(r"(?i)wchat\.freshchat\.com|fw-cdn\.com").unwrap()),
+            ("intercom", "live_chat", Regex::new(r"(?i)widget\.intercom\.io").unwrap()),
+            ("crisp", "live_chat", Regex::new(r"(?i)client\.crisp\.chat").unwrap()),
+            ("tidio", "live_chat", Regex::new(r"(?i)code\.tidio\.co").unwrap()),
+            ("drift", "live_chat", Regex::new(r"(?i)js\.driftt\.com").unwrap()),
+            ("ada", "live_chat", Regex::new(r"(?i)static\.ada\.support").unwrap()),
+            ("shopify-inbox", "live_chat", Regex::new(r"(?i)shopify-chat-app|shopifycloud\.com/shopify-chat").unwrap()),
+            ("hubspot-chat", "live_chat", Regex::new(r"(?i)js\.hs-scripts\.com|hubspot-messages-iframe").unwrap()),
+            ("floating-whatsapp", "whatsapp_widget", Regex::new(r"(?i)whatsapp-chat-button|joinchat|wa-widget").unwrap()),
+            ("wa.me", "whatsapp_link", Regex::new(r#"(?i)https?://(?:wa\.me|api\.whatsapp\.com/send)/[^\s'"<>]{3,60}"#).unwrap()),
+        ],
+        ad_pixels: vec![
+            ("meta-pixel", Regex::new(r"(?i)connect\.facebook\.net/[^'\s]+fbevents\.js|fbq\(\s*['\x22]init['\x22]").unwrap()),
+            ("google-ads", Regex::new(r"(?i)AW-\d{8,12}|googleadservices\.com/pagead/conversion").unwrap()),
+            ("tiktok-pixel", Regex::new(r"(?i)analytics\.tiktok\.com/i18n/pixel").unwrap()),
+            ("pinterest-tag", Regex::new(r"(?i)s\.pinimg\.com/ct/core\.js").unwrap()),
+            ("linkedin-insight", Regex::new(r"(?i)snap\.licdn\.com/li\.lms-analytics/insight\.min\.js").unwrap()),
+        ],
+        whatsapp_phone: Regex::new(r"(?i)(?:wa\.me/|whatsapp\.com/send/?\?[^'\x22\s]*phone=)\+?(\d{8,15})").unwrap(),
+        social_links: Regex::new(r#"(?i)https?://(?:www\.)?(?:instagram\.com|linkedin\.com/company|facebook\.com|x\.com|twitter\.com)/[a-zA-Z0-9._-]{2,40}"#).unwrap(),
+    })
+}
+
+pub fn whitelisted_coordinator_pubkeys() -> HashSet<String> {
+    let raw = std::env::var("CYBERFLY_CRAWL_COORDINATOR_PUBKEYS")
+        .unwrap_or_else(|_| DEFAULT_QEFRO_COORDINATOR_PUBKEY.to_string());
+    raw.split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect()
+}
+
+pub fn verify_coordinator_task(task: &SignedCrawlTask, signature_hex: &str) -> Result<(), String> {
+    let whitelist = whitelisted_coordinator_pubkeys();
+    let pk = task.coordinator_pubkey.trim().to_lowercase();
+    if !whitelist.contains(&pk) {
+        return Err("Coordinator Ed25519 pubkey is not whitelisted".into());
+    }
+    if task.hosts.is_empty() || task.hosts.len() > 50 {
+        return Err("Task hosts count must be between 1 and 50".into());
+    }
+    validate_timestamp(task.timestamp, Some(300)).map_err(|e| e.to_string())?;
+    let pk_bytes = hex::decode(&pk).map_err(|_| "Invalid pubkey hex".to_string())?;
+    let sig_bytes = hex::decode(signature_hex.trim()).map_err(|_| "Invalid signature hex".to_string())?;
+    let hosts_csv = task
+        .hosts
+        .iter()
+        .map(|h| h.hostname.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let canonical = format!("task|{}|{}|{}|{}", task.task_id, pk, task.timestamp, hosts_csv);
+    verify_signature(&pk_bytes, canonical.as_bytes(), &sig_bytes).map_err(|e| e.to_string())
+}
+
+fn verify_gossip_claim(task_id: &str, node_pubkey: &str, timestamp: i64, sig_hex: &str) -> bool {
+    if validate_timestamp(timestamp, Some(300)).is_err() {
+        return false;
+    }
+    let pk = node_pubkey.trim().to_lowercase();
+    let Ok(pk_bytes) = hex::decode(&pk) else { return false };
+    let Ok(sig_bytes) = hex::decode(sig_hex.trim()) else { return false };
+    let msg = format!("gossip_claim|{task_id}|{pk}|{timestamp}");
+    verify_signature(&pk_bytes, msg.as_bytes(), &sig_bytes).is_ok()
+}
+
+pub fn verify_node_submission(sub: &SubmitTaskBody) -> bool {
+    if validate_timestamp(sub.timestamp, Some(300)).is_err() {
+        return false;
+    }
+    let pk = sub.node_pubkey.trim().to_lowercase();
+    let Ok(pk_bytes) = hex::decode(&pk) else { return false };
+    let Ok(sig_bytes) = hex::decode(sub.signature.trim()) else { return false };
+    let summary = sub
+        .results
+        .iter()
+        .map(|r| format!("{}:{}:{}", r.audit.hostname, r.audit.state, r.audit.status_code))
+        .collect::<Vec<_>>()
+        .join("|");
+    let digest = sha256_hex(&summary);
+    let msg = format!("submit|{}|{pk}|{}|{digest}", sub.task_id, sub.timestamp);
+    verify_signature(&pk_bytes, msg.as_bytes(), &sig_bytes).is_ok()
+}
+
+fn sha256_hex(input: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(input.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn jitter_delay_ms(task_id: &str, node_pubkey: &str) -> u64 {
+    let mut h = Sha256::new();
+    h.update(task_id.as_bytes());
+    h.update(b":");
+    h.update(node_pubkey.as_bytes());
+    let d = h.finalize();
+    let n = u64::from_le_bytes(d[..8].try_into().unwrap_or([0u8; 8]));
+    60 + (n % 640)
+}
+
+fn build_http_client() -> reqwest::Client {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        USER_AGENT,
+        HeaderValue::from_static("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"),
+    );
+    headers.insert(ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"));
+    headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
+    headers.insert(UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .danger_accept_invalid_certs(true)
+        .timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .expect("reqwest client")
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(m) = v6.to_ipv4_mapped() {
+                return is_private_ip(IpAddr::V4(m));
+            }
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+async fn is_safe_callback_url(raw_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url) else { return false };
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else { return false };
+    let host_low = host.to_lowercase();
+    if host_low == "localhost"
+        || host_low.ends_with(".local")
+        || host_low.ends_with(".internal")
+        || host_low.parse::<IpAddr>().is_ok()
+    {
+        return false;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let ok = match tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host((host_low.as_str(), port))).await {
+        Ok(Ok(addrs)) => {
+            let mut saw_any = false;
+            for a in addrs {
+                saw_any = true;
+                if is_private_ip(a.ip()) {
+                    return false;
+                }
+            }
+            saw_any
+        }
+        _ => false,
+    };
+    ok
+}
+
+fn parse_root_and_tld(hostname: &str) -> Option<(String, String)> {
+    let h = hostname.trim().to_lowercase().trim_start_matches("www.").to_string();
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let last2 = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+    if MULTI_PART_TLDS.contains(&last2.as_str()) && parts.len() >= 3 {
+        Some((format!("{}.{last2}", parts[parts.len() - 3]), last2))
+    } else {
+        Some((last2, parts[parts.len() - 1].to_string()))
+    }
+}
+
+fn authoritative_rdap_url(tld: &str, domain: &str) -> Option<String> {
+    match tld {
+        "com" => Some(format!("https://rdap.verisign.com/com/v1/domain/{domain}")),
+        "net" => Some(format!("https://rdap.verisign.com/net/v1/domain/{domain}")),
+        "org" => Some(format!("https://rdap.publicinterestregistry.org/rdap/domain/{domain}")),
+        "io" | "ai" | "info" => Some(format!("https://rdap.identitydigital.services/rdap/domain/{domain}")),
+        "dev" | "app" => Some(format!("https://pubapi.registry.google/rdap/domain/{domain}")),
+        "in" => Some(format!("https://rdap.nixiregistry.in/rdap/domain/{domain}")),
+        "com.br" | "br" => Some(format!("https://rdap.registro.br/domain/{domain}")),
+        _ => None,
+    }
+}
+
+async fn doh_ns(client: &reqwest::Client, url: &str, domain: &str) -> Option<(i64, i64)> {
+    let r = client
+        .get(url)
+        .query(&[("name", domain), ("type", "NS")])
+        .header(ACCEPT, "application/dns-json")
+        .timeout(Duration::from_secs(7))
+        .send()
+        .await
+        .ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let v = r.json::<serde_json::Value>().await.ok()?;
+    let st = v.get("Status").and_then(|x| x.as_i64())?;
+    let ans = v.get("Answer").and_then(|x| x.as_array()).map(|a| a.len() as i64).unwrap_or(0);
+    Some((st, ans))
+}
+
+async fn check_expired_safe(client: &reqwest::Client, host: &str, det: i64) -> Option<ExpiredDomainRow> {
+    let (root, tld) = parse_root_and_tld(host)?;
+    let rdap = authoritative_rdap_url(&tld, &root)?;
+    let (cf_st, cf_ns) = doh_ns(client, "https://cloudflare-dns.com/dns-query", &root).await?;
+    let mut rdap_status = -1;
+    let verdict = if cf_st == 3 && cf_ns == 0 {
+        match doh_ns(client, "https://dns.google/resolve", &root).await {
+            Some((3, 0)) => match client.get(&rdap).timeout(Duration::from_secs(8)).send().await {
+                Ok(rr) => {
+                    rdap_status = rr.status().as_u16() as i64;
+                    let body = rr.text().await.unwrap_or_default().to_lowercase();
+                    let bad = body.contains("server not found")
+                        || body.contains("not supported")
+                        || body.contains("rate limit");
+                    if rdap_status == 404 && !bad {
+                        "AVAILABLE".to_string()
+                    } else if rdap_status == 200 {
+                        "registered_no_ns".to_string()
+                    } else {
+                        format!("nxdomain_rdap_{rdap_status}")
+                    }
+                }
+                Err(_) => "nxdomain_rdap_err".to_string(),
+            },
+            Some((0, n)) if n > 0 => "registered_active".to_string(),
+            _ => "dns_disagreement".to_string(),
+        }
+    } else if cf_st == 0 && cf_ns > 0 {
+        "registered_active".to_string()
+    } else {
+        format!("dns_status_{cf_st}")
+    };
+
+    Some(ExpiredDomainRow {
+        root_domain: root,
+        tld,
+        detections_2018: det,
+        dns_status: cf_st,
+        ns_count: cf_ns,
+        rdap_status,
+        verdict,
+        checked_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    })
+}
+
+async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> NodeCrawlResult {
+    let host = target.hostname.trim().to_lowercase();
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    // SSRF Guard: resolve DNS first & refuse IP literals or private/metadata targets
+    let mut resolved_ips = Vec::new();
+    let blocked = host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.parse::<IpAddr>().is_ok();
+    if !blocked {
+        if let Ok(Ok(addrs)) =
+            tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host((host.as_str(), 443))).await
+        {
+            let mut seen = BTreeSet::new();
+            for a in addrs {
+                if is_private_ip(a.ip()) {
+                    return NodeCrawlResult {
+                        audit: LiveAuditRow {
+                            hostname: host.clone(), tech_2018: "cyberfly".into(), detections_2018: target.detections,
+                            status_code: 0, final_url: String::new(), is_https: 0, ttfb_ms: 0,
+                            title: String::new(), generator: String::new(), detected_techs: String::new(),
+                            emails: String::new(), contact_links: String::new(), issues: "PRIVATE_TARGET_BLOCKED".into(),
+                            state: "blocked_ssrf".into(), error: "Private IP refused".into(), scanned_at: now,
+                            has_chat_widget: Some("no".into()), chat_kinds: Some(String::new()),
+                            chat_providers: Some(String::new()), widget_evidence: Some(String::new()),
+                            email_source: Some(String::new()), whatsapp_phone: Some(String::new()),
+                            ad_pixels: Some(String::new()), social_links: Some(String::new()), expired_check: None,
+                        },
+                        resolved_ips: None,
+                    };
+                }
+                let s = a.ip().to_string();
+                if seen.insert(s.clone()) && resolved_ips.len() < 6 {
+                    resolved_ips.push(s);
+                }
+            }
+        }
+    } else {
+        return NodeCrawlResult {
+            audit: LiveAuditRow {
+                hostname: host, tech_2018: "cyberfly".into(), detections_2018: target.detections,
+                status_code: 0, final_url: String::new(), is_https: 0, ttfb_ms: 0,
+                title: String::new(), generator: String::new(), detected_techs: String::new(),
+                emails: String::new(), contact_links: String::new(), issues: "PRIVATE_TARGET_BLOCKED".into(),
+                state: "blocked_ssrf".into(), error: "Invalid/private target".into(), scanned_at: now,
+                has_chat_widget: Some("no".into()), chat_kinds: Some(String::new()),
+                chat_providers: Some(String::new()), widget_evidence: Some(String::new()),
+                email_source: Some(String::new()), whatsapp_phone: Some(String::new()),
+                ad_pixels: Some(String::new()), social_links: Some(String::new()), expired_check: None,
+            },
+            resolved_ips: None,
+        };
+    }
+
+    let pats = patterns();
+    let t0 = Instant::now();
+    let mut status_code = 0i64;
+    let mut final_url = String::new();
+    let mut is_https = 0i64;
+    let mut ttfb_ms = 0i64;
+    let mut title = String::new();
+    let mut generator = String::new();
+    let mut detected: Vec<String> = Vec::new();
+    let mut emails_set: BTreeSet<String> = BTreeSet::new();
+    let mut issues: Vec<String> = Vec::new();
+    let mut state = "dead".to_string();
+    let mut error = String::new();
+    let mut has_chat_widget = "no".to_string();
+    let mut chat_kinds: BTreeSet<String> = BTreeSet::new();
+    let mut chat_providers: BTreeSet<String> = BTreeSet::new();
+    let mut whatsapp_phone = String::new();
+    let mut ad_pixels: Vec<String> = Vec::new();
+    let mut social_links: Vec<String> = Vec::new();
+
+    let mut resp_opt = None;
+    for scheme in ["https", "http"] {
+        match client.get(format!("{scheme}://{host}")).send().await {
+            Ok(r) => {
+                ttfb_ms = t0.elapsed().as_millis() as i64;
+                resp_opt = Some(r);
+                break;
+            }
+            Err(e) => {
+                error = if e.is_timeout() { "Timeout".into() } else { "ConnectError".into() };
+                if scheme == "https" {
+                    issues.push("HTTPS_FAILED".into());
+                }
+            }
+        }
+    }
+
+    if let Some(resp) = resp_opt {
+        status_code = resp.status().as_u16() as i64;
+        final_url = resp.url().to_string();
+        is_https = if final_url.starts_with("https://") { 1 } else { 0 };
+        let headers_str = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| format!("{}: {}", k.as_str(), v.to_str().unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = resp.text().await.unwrap_or_default();
+        let head = &body[..body.len().min(140_000)];
+
+        if let Some(cap) = pats.title.captures(head) {
+            title = cap[1].split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+        }
+        if let Some(cap) = pats.generator.captures(head) {
+            generator = cap[1].trim().chars().take(80).collect();
+        }
+        let blob = format!("{headers_str}\n{}", &head[..head.len().min(110_000)]);
+        for (name, re) in &pats.techs {
+            if re.is_match(&blob) {
+                detected.push((*name).to_string());
+            }
+        }
+        for (prov, kind, re) in &pats.chat_widgets {
+            if re.is_match(&blob) {
+                chat_kinds.insert((*kind).to_string());
+                chat_providers.insert((*prov).to_string());
+                if *kind != "whatsapp_link" {
+                    has_chat_widget = "yes".into();
+                }
+            }
+        }
+        if let Some(cap) = pats.whatsapp_phone.captures(head) {
+            whatsapp_phone = format!("+{}", &cap[1]);
+        }
+        for (px, re) in &pats.ad_pixels {
+            if re.is_match(&blob) {
+                ad_pixels.push((*px).to_string());
+            }
+        }
+        let mut seen_soc = BTreeSet::new();
+        for m in pats.social_links.find_iter(head) {
+            let u = m.as_str().trim_end_matches('/').to_string();
+            if seen_soc.insert(u.to_lowercase()) {
+                social_links.push(u);
+                if social_links.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        for m in pats.email.find_iter(head) {
+            let em = m.as_str().to_lowercase().trim_matches('.').to_string();
+            if let Some((_, d)) = em.split_once('@') {
+                if !IGNORED_EMAIL_DOMAINS.contains(&d)
+                    && !em.ends_with(".png")
+                    && !em.ends_with(".jpg")
+                    && !em.ends_with(".svg")
+                {
+                    emails_set.insert(em);
+                    if emails_set.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let waf_blob = format!("{headers_str}\n{title}\n{}", &head[..head.len().min(10_000)]);
+        let is_waf = matches!(status_code, 401 | 403 | 429 | 503) && pats.waf.is_match(&waf_blob);
+        if is_waf {
+            state = "live_waf_protected".into();
+        } else if status_code >= 500 {
+            state = "broken_5xx".into();
+            issues.push("BROKEN_5XX".into());
+        } else if status_code >= 400 {
+            state = "http_error".into();
+        } else if pats.parked.is_match(&waf_blob) {
+            state = "parked".into();
+            issues.push("PARKED".into());
+        } else {
+            state = "alive".into();
+        }
+        if is_https == 0 {
+            issues.push("NO_HTTPS".into());
+        }
+        if ttfb_ms > 2500 {
+            issues.push("SLOW_TTFB".into());
+        }
+        error.clear();
+    }
+
+    let mut expired_check = None;
+    if state == "dead" {
+        if let Some(ec) = check_expired_safe(client, &host, target.detections).await {
+            if ec.verdict == "AVAILABLE" {
+                state = "expired_available".into();
+                issues.push("EXPIRED_AVAILABLE".into());
+            }
+            expired_check = Some(ec);
+        }
+    }
+
+    let emails_str = emails_set.into_iter().collect::<Vec<_>>().join(",");
+    let email_source = if emails_str.is_empty() { "" } else { "homepage" }.to_string();
+
+    NodeCrawlResult {
+        audit: LiveAuditRow {
+            hostname: host,
+            tech_2018: "cyberfly".into(),
+            detections_2018: target.detections,
+            status_code,
+            final_url,
+            is_https,
+            ttfb_ms,
+            title,
+            generator,
+            detected_techs: detected.join(","),
+            emails: emails_str,
+            contact_links: String::new(),
+            issues: issues.join(","),
+            state,
+            error,
+            scanned_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            has_chat_widget: Some(has_chat_widget),
+            chat_kinds: Some(chat_kinds.into_iter().collect::<Vec<_>>().join(";")),
+            chat_providers: Some(chat_providers.into_iter().collect::<Vec<_>>().join(";")),
+            widget_evidence: Some(String::new()),
+            email_source: Some(email_source),
+            whatsapp_phone: Some(whatsapp_phone),
+            ad_pixels: Some(ad_pixels.join(",")),
+            social_links: Some(social_links.join(";")),
+            expired_check,
+        },
+        resolved_ips: if resolved_ips.is_empty() { None } else { Some(resolved_ips) },
+    }
+}
+
+pub async fn execute_signed_task(
+    client: &reqwest::Client,
+    signing_key: &SigningKey,
+    task: SignedCrawlTask,
+    concurrency: usize,
+) -> SubmitTaskBody {
+    let results: Vec<NodeCrawlResult> = stream::iter(task.hosts.into_iter().take(50))
+        .map(|t| crawl_single(client, t))
+        .buffer_unordered(concurrency.max(1))
+        .collect()
+        .await;
+
+    let node_pk = hex::encode(signing_key.verifying_key().to_bytes());
+    let ts = Utc::now().timestamp();
+    let summary = results
+        .iter()
+        .map(|r| format!("{}:{}:{}", r.audit.hostname, r.audit.state, r.audit.status_code))
+        .collect::<Vec<_>>()
+        .join("|");
+    let digest = sha256_hex(&summary);
+    let msg = format!("submit|{}|{}|{}|{}", task.task_id, node_pk, ts, digest);
+    let sig = signing_key.sign(msg.as_bytes());
+
+    SubmitTaskBody {
+        task_id: task.task_id,
+        node_pubkey: node_pk,
+        timestamp: ts,
+        results,
+        signature: hex::encode(sig.to_bytes()),
+    }
+}
+
+impl CrawlMeshState {
+    fn prune_maps_if_needed(&self) {
+        if self.claimed_tasks.len() > 2000 {
+            self.claimed_tasks.clear();
+        }
+        if self.results_cache.len() > 250 {
+            self.results_cache.clear();
+        }
+        if self.published_callbacks.len() > 500 {
+            self.published_callbacks.clear();
+        }
+    }
+
+    /// Process an inbound gossip message on `cyberfly-crawl-jobs-v1`.
+    pub fn handle_job_gossip(self: &Arc<Self>, payload: &[u8]) {
+        let Ok(msg) = serde_json::from_slice::<CrawlJobGossip>(payload) else {
+            return;
+        };
+        self.prune_maps_if_needed();
+
+        match msg {
+            CrawlJobGossip::TaskClaim {
+                task_id,
+                node_pubkey,
+                timestamp,
+                signature,
+            } => {
+                if !verify_gossip_claim(&task_id, &node_pubkey, timestamp, &signature) {
+                    return;
+                }
+                let pk = node_pubkey.trim().to_lowercase();
+                self.claimed_tasks
+                    .entry(task_id)
+                    .and_modify(|existing| {
+                        // Deterministic tie-breaker: lowest pubkey wins if 2 nodes claimed concurrently
+                        if pk < *existing {
+                            *existing = pk.clone();
+                        }
+                    })
+                    .or_insert(pk);
+            }
+            CrawlJobGossip::TaskOffer {
+                task,
+                coordinator_signature,
+            } => {
+                if let Err(err) = verify_coordinator_task(&task, &coordinator_signature) {
+                    tracing::warn!(task_id = %task.task_id, error = %err, "Dropped unauthorized crawl TaskOffer");
+                    return;
+                }
+                // Busy nodes skip immediately so a free node claims the task
+                if self.active_tasks.load(Ordering::SeqCst) >= self.max_concurrent_tasks {
+                    return;
+                }
+                if self.claimed_tasks.contains_key(&task.task_id) {
+                    return;
+                }
+
+                let mesh = Arc::clone(self);
+                tokio::spawn(async move {
+                    let delay = jitter_delay_ms(&task.task_id, &mesh.node_pubkey);
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+
+                    if mesh.claimed_tasks.contains_key(&task.task_id)
+                        || mesh.active_tasks.load(Ordering::SeqCst) >= mesh.max_concurrent_tasks
+                    {
+                        return;
+                    }
+
+                    // Broadcast our signed TaskClaim over iroh-gossip
+                    mesh.claimed_tasks
+                        .insert(task.task_id.clone(), mesh.node_pubkey.clone());
+                    let ts = Utc::now().timestamp();
+                    let claim_msg = format!("gossip_claim|{}|{}|{ts}", task.task_id, mesh.node_pubkey);
+                    let claim_sig = hex::encode(mesh.signing_key.sign(claim_msg.as_bytes()).to_bytes());
+                    if let Ok(bytes) = serde_json::to_vec(&CrawlJobGossip::TaskClaim {
+                        task_id: task.task_id.clone(),
+                        node_pubkey: mesh.node_pubkey.clone(),
+                        timestamp: ts,
+                        signature: claim_sig,
+                    }) {
+                        let _ = mesh.jobs_outbound_tx.send(Bytes::from(bytes));
+                    }
+
+                    // Short tie-break window for any simultaneous claim from another node
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    let won = mesh
+                        .claimed_tasks
+                        .get(&task.task_id)
+                        .map(|winner| *winner == mesh.node_pubkey)
+                        .unwrap_or(false);
+                    if !won {
+                        return;
+                    }
+
+                    // Atomically reserve a worker slot
+                    if mesh
+                        .active_tasks
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                            if cur < mesh.max_concurrent_tasks {
+                                Some(cur + 1)
+                            } else {
+                                None
+                            }
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _guard = ActiveTaskGuard {
+                        mesh: Arc::clone(&mesh),
+                    };
+
+                    let callback_url = task.callback_url.clone();
+                    let host_count = task.hosts.len();
+                    let task_id = task.task_id.clone();
+                    tracing::info!(
+                        task_id = %task_id,
+                        hosts = host_count,
+                        "🕷️ Free CyberFly node claimed iroh-gossip crawl task"
+                    );
+
+                    let submission = execute_signed_task(&mesh.http_client, &mesh.signing_key, task, 10).await;
+                    mesh.completed_tasks.fetch_add(1, Ordering::Relaxed);
+                    mesh.results_cache.insert(task_id.clone(), submission.clone());
+
+                    // 1. Broadcast signed crawl results onto `cyberfly-crawl-results-v1` via Iroh Gossip
+                    if let Ok(bytes) = serde_json::to_vec(&submission) {
+                        let _ = mesh.results_outbound_tx.send(Bytes::from(bytes));
+                    }
+
+                    // 2. Also POST directly to callback_url if present & passes SSRF guard
+                    if let Some(cb) = callback_url {
+                        if is_safe_callback_url(&cb).await {
+                            let _ = mesh
+                                .http_client
+                                .post(&cb)
+                                .json(&submission)
+                                .timeout(Duration::from_secs(20))
+                                .send()
+                                .await;
+                        }
+                    }
+                    tracing::info!(
+                        task_id = %task_id,
+                        results = submission.results.len(),
+                        "✅ Published signed crawl results over iroh-gossip"
+                    );
+                });
+            }
+        }
+    }
+
+    /// Process an inbound signed `SubmitTaskBody` received on `cyberfly-crawl-results-v1`.
+    pub fn handle_result_gossip(self: &Arc<Self>, payload: &[u8]) {
+        let Ok(sub) = serde_json::from_slice::<SubmitTaskBody>(payload) else {
+            return;
+        };
+        if !verify_node_submission(&sub) {
+            tracing::warn!(task_id = %sub.task_id, "Dropped crawl result with invalid node Ed25519 signature");
+            return;
+        }
+        self.prune_maps_if_needed();
+        let task_id = sub.task_id.clone();
+        self.results_cache.insert(task_id.clone(), sub.clone());
+
+        // If this node was the gateway that published `task_id`, relay the gossiped result to callback_url!
+        if let Some((_, cb)) = self.published_callbacks.remove(&task_id) {
+            let client = self.http_client.clone();
+            tokio::spawn(async move {
+                if is_safe_callback_url(&cb).await {
+                    let _ = client
+                        .post(&cb)
+                        .json(&sub)
+                        .timeout(Duration::from_secs(20))
+                        .send()
+                        .await;
+                }
+            });
+        }
+    }
+}
+
+/// Publish a Qefro-signed crawl task into the CyberFly Iroh Gossip mesh: `POST /v1/crawl/publish`.
+/// Strictly verifies Qefro Intel's whitelisted Ed25519 coordinator pubkey before gossiping.
+/// Any free CyberFly node on the iroh mesh claims it, crawls from its IP, and gossips signed results back.
+pub async fn crawl_publish_handler(Json(env): Json<PushTaskEnvelope>) -> impl IntoResponse {
+    if let Err(reason) = verify_coordinator_task(&env.task, &env.coordinator_signature) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": reason, "code": "coordinator_unauthorized" })),
+        );
+    }
+    let Some(mesh) = global_crawl_mesh() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Iroh crawl mesh is not initialized", "code": "mesh_unavailable" })),
+        );
+    };
+
+    let task_id = env.task.task_id.clone();
+    let host_count = env.task.hosts.len();
+    if let Some(ref cb) = env.task.callback_url {
+        mesh.published_callbacks.insert(task_id.clone(), cb.clone());
+    }
+
+    let gossip_msg = CrawlJobGossip::TaskOffer {
+        task: env.task,
+        coordinator_signature: env.coordinator_signature,
+    };
+    let Ok(bytes) = serde_json::to_vec(&gossip_msg) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Failed to serialize crawl offer" })),
+        );
+    };
+
+    // Broadcast to all connected CyberFly peers over `cyberfly-crawl-jobs-v1`
+    let _ = mesh.jobs_outbound_tx.send(Bytes::from(bytes.clone()));
+    // Also evaluate locally so this node can compete as a free worker too
+    mesh.handle_job_gossip(&bytes);
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "mode": "iroh-gossip",
+            "task_id": task_id,
+            "hosts": host_count,
+            "topic": "cyberfly-crawl-jobs-v1",
+        })),
+    )
+}
+
+/// Fetch gossiped crawl result by `task_id`: `GET /v1/crawl/results/{task_id}`.
+pub async fn crawl_result_handler(Path(task_id): Path<String>) -> impl IntoResponse {
+    let Some(mesh) = global_crawl_mesh() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Iroh crawl mesh is not initialized" })),
+        );
+    };
+    let out = if let Some(res) = mesh.results_cache.get(&task_id) {
+        (StatusCode::OK, Json(json!({ "status": "completed", "submission": res.value() })))
+    } else {
+        (StatusCode::ACCEPTED, Json(json!({ "status": "pending", "task_id": task_id })))
+    };
+    out
+}
+
+/// Direct synchronous single-node execution fallback: `POST /v1/crawl/task`.
+/// Also strictly gated by the whitelisted Qefro Intel Ed25519 coordinator pubkey.
+pub async fn crawl_task_handler(
+    State(state): State<ApiV1State>,
+    Json(env): Json<PushTaskEnvelope>,
+) -> impl IntoResponse {
+    if let Err(reason) = verify_coordinator_task(&env.task, &env.coordinator_signature) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": reason, "code": "coordinator_unauthorized" })),
+        );
+    }
+    let client = build_http_client();
+    let signed_response = execute_signed_task(&client, &state.signing_key, env.task, 12).await;
+    (StatusCode::OK, Json(json!(signed_response)))
+}
+
+/// Live node crawl-mesh status: `GET /v1/crawl/status`.
+pub async fn crawl_status_handler() -> impl IntoResponse {
+    let whitelist: Vec<String> = whitelisted_coordinator_pubkeys().into_iter().collect();
+    if let Some(mesh) = global_crawl_mesh() {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "enabled": true,
+                "transport": "iroh-gossip",
+                "jobs_topic": "cyberfly-crawl-jobs-v1",
+                "results_topic": "cyberfly-crawl-results-v1",
+                "node_pubkey": mesh.node_pubkey,
+                "active_tasks": mesh.active_tasks.load(Ordering::Relaxed),
+                "max_concurrent_tasks": mesh.max_concurrent_tasks,
+                "completed_tasks": mesh.completed_tasks.load(Ordering::Relaxed),
+                "cached_results": mesh.results_cache.len(),
+                "whitelisted_coordinators": whitelist,
+            })),
+        )
+    } else {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "enabled": false,
+                "whitelisted_coordinators": whitelist,
+            })),
+        )
+    }
+}

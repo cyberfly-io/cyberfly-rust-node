@@ -18,7 +18,7 @@ env:
 
 jobs:
   build-rust-binaries:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     # Build inside debian:bookworm container to match runtime GLIBC version
     container: debian:bookworm
     strategy:
@@ -26,8 +26,10 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             arch: amd64
+            runner: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
             arch: arm64
+            runner: ubuntu-24.04-arm
     
     steps:
       - name: Checkout repository
@@ -36,7 +38,7 @@ jobs:
       - name: Install build dependencies
         run: |
           apt-get update
-          apt-get install -y build-essential perl make curl git cmake gcc-aarch64-linux-gnu g++-aarch64-linux-gnu pkg-config libssl-dev clang
+          apt-get install -y build-essential perl make curl git cmake pkg-config libssl-dev clang
 
       - name: Install Rust toolchain
         run: |
@@ -54,26 +56,27 @@ jobs:
           # Cache the target directory for this specific target
           cache-targets: true
 
-      - name: Setup cross-compilation for ARM64
-        if: matrix.arch == 'arm64'
+      - name: Fetch pinned native chat runtime
+        shell: bash
         run: |
-          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-          echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> $GITHUB_ENV
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
+          revision=75d911fff3e880fda4d5eadb3bba22bcebbb7293
+          git init /tmp/llama-src
+          git -C /tmp/llama-src fetch --depth 1 https://github.com/ggml-org/llama.cpp.git "$revision"
+          git -C /tmp/llama-src checkout --detach FETCH_HEAD
+          test "$(git -C /tmp/llama-src rev-parse HEAD)" = "$revision"
+          echo "LLAMA_CPP_DIR=/tmp/llama-src" >> "$GITHUB_ENV"
+          echo "CYBERFLY_LLAMA_STATIC=1" >> "$GITHUB_ENV"
 
       - name: Build for ${{ matrix.target }}
         run: |
           . "$HOME/.cargo/env"
           # Enable jemalloc on Linux for better runtime performance
-          cargo build --release --target ${{ matrix.target }} --features jemalloc -j$(nproc)
+          cargo build --release --target ${{ matrix.target }} --locked --features jemalloc,inference-llamacpp -j$(nproc)
 
       - name: Strip binary
         run: |
-          if [ "${{ matrix.arch }}" = "amd64" ]; then
-            strip target/${{ matrix.target }}/release/cyberfly-rust-node
-          else
-            aarch64-linux-gnu-strip target/${{ matrix.target }}/release/cyberfly-rust-node || true
-          fi
+          strip target/${{ matrix.target }}/release/cyberfly-rust-node
+          ldd target/${{ matrix.target }}/release/cyberfly-rust-node
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4

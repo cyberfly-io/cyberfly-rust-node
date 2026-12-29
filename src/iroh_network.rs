@@ -175,6 +175,8 @@ pub struct IrohNetwork {
     inference_jobs_topic: TopicId,  // Topic for inference job distribution
     inference_results_topic: TopicId,  // Topic for inference results
     compute_ads_topic: TopicId,  // Topic for signed compute & inference advertisements
+    crawl_jobs_topic: TopicId,  // Topic for Qefro-signed distributed crawl task offers & claims
+    crawl_results_topic: TopicId,  // Topic for node-signed crawl results
     // Senders for broadcasting (set after subscribing)
     data_sender: Option<Arc<Mutex<GossipSender>>>,
     sync_sender: Option<Arc<Mutex<GossipSender>>>,  // Sync topic sender
@@ -182,6 +184,8 @@ pub struct IrohNetwork {
     inference_jobs_sender: Option<Arc<Mutex<GossipSender>>>,  // Inference jobs topic sender
     inference_results_sender: Option<Arc<Mutex<GossipSender>>>,  // Inference results topic sender
     compute_ads_sender: Option<Arc<Mutex<GossipSender>>>,  // Compute ads topic sender
+    crawl_jobs_sender: Option<Arc<Mutex<GossipSender>>>,  // Crawl jobs topic sender
+    crawl_results_sender: Option<Arc<Mutex<GossipSender>>>,  // Crawl results topic sender
     // Improved gossip discovery (postcard serialization + ed25519 signatures)
     improved_discovery_peers: Arc<dashmap::DashMap<EndpointId, PeerInfo>>,
     // Peer tracking with addresses - stores peers seen in gossip messages
@@ -203,6 +207,10 @@ pub struct IrohNetwork {
     distributed_scheduler: Option<Arc<crate::distributed_scheduler::DistributedScheduler>>,
     // Optional live local advertisement template updated by this node
     local_compute_ad: Option<Arc<tokio::sync::RwLock<Option<crate::distributed_scheduler::NodeAdvertisement>>>>,
+    // Optional distributed crawl mesh state + outbound gossip channels
+    crawl_mesh: Option<Arc<crate::crawl_worker::CrawlMeshState>>,
+    crawl_jobs_outbound_rx: Option<mpsc::UnboundedReceiver<axum::body::Bytes>>,
+    crawl_results_outbound_rx: Option<mpsc::UnboundedReceiver<axum::body::Bytes>>,
 }
 
 impl IrohNetwork {
@@ -288,6 +296,18 @@ impl IrohNetwork {
         self.local_compute_ad = Some(local_ad);
     }
 
+    /// Attach the distributed Qefro crawl mesh state and outbound iroh-gossip channels
+    pub fn attach_crawl_mesh(
+        &mut self,
+        mesh: Arc<crate::crawl_worker::CrawlMeshState>,
+        jobs_rx: mpsc::UnboundedReceiver<axum::body::Bytes>,
+        results_rx: mpsc::UnboundedReceiver<axum::body::Bytes>,
+    ) {
+        self.crawl_mesh = Some(mesh);
+        self.crawl_jobs_outbound_rx = Some(jobs_rx);
+        self.crawl_results_outbound_rx = Some(results_rx);
+    }
+
     /// Get the inference results sender for broadcasting results via gossip
     pub fn inference_results_sender(&self) -> Option<Arc<Mutex<GossipSender>>> {
         self.inference_results_sender.clone()
@@ -339,6 +359,11 @@ impl IrohNetwork {
         // Distributed compute & inference capability advertisement topic
         let compute_ads_topic =
             TopicId::from_bytes(crate::distributed_scheduler::CYBERFLY_COMPUTE_ADS_TOPIC_BYTES);
+        // Distributed Qefro crawl task & result gossip topics
+        let crawl_jobs_topic =
+            TopicId::from_bytes(crate::crawl_worker::CYBERFLY_CRAWL_JOBS_TOPIC_BYTES);
+        let crawl_results_topic =
+            TopicId::from_bytes(crate::crawl_worker::CYBERFLY_CRAWL_RESULTS_TOPIC_BYTES);
         
         // Parse bootstrap peers (includes hardcoded peer, filtered by local node_id)
         let bootstrap_peers = Self::parse_bootstrap_peers(&bootstrap_peer_strings, node_id);
@@ -363,12 +388,16 @@ impl IrohNetwork {
             inference_jobs_topic,
             inference_results_topic,
             compute_ads_topic,
+            crawl_jobs_topic,
+            crawl_results_topic,
             data_sender: None,
             sync_sender: None,
             latency_sender: None,
             inference_jobs_sender: None,
             inference_results_sender: None,
             compute_ads_sender: None,
+            crawl_jobs_sender: None,
+            crawl_results_sender: None,
             improved_discovery_peers: Arc::new(dashmap::DashMap::new()),
             discovered_peers: Arc::new(dashmap::DashMap::new()),
             peer_announcement_cache: Arc::new(dashmap::DashMap::new()),
@@ -379,6 +408,9 @@ impl IrohNetwork {
             inference_scheduler: None,
             distributed_scheduler: None,
             local_compute_ad: None,
+            crawl_mesh: None,
+            crawl_jobs_outbound_rx: None,
+            crawl_results_outbound_rx: None,
         }
     }
 
@@ -858,6 +890,19 @@ impl IrohNetwork {
         self.compute_ads_sender = Some(compute_ads_sender.clone());
         tracing::info!("✓ Subscribed to cyberfly-compute-ads topic");
 
+        // Subscribe to distributed Qefro crawl task & result gossip topics
+        let crawl_jobs_topic = self.gossip.subscribe(self.crawl_jobs_topic, bootstrap_peers.clone()).await?;
+        let (crawl_jobs_sender, crawl_jobs_receiver) = crawl_jobs_topic.split();
+        let crawl_jobs_sender = Arc::new(Mutex::new(crawl_jobs_sender));
+        self.crawl_jobs_sender = Some(crawl_jobs_sender.clone());
+        tracing::info!("✓ Subscribed to cyberfly-crawl-jobs-v1 topic");
+
+        let crawl_results_topic = self.gossip.subscribe(self.crawl_results_topic, bootstrap_peers.clone()).await?;
+        let (crawl_results_sender, crawl_results_receiver) = crawl_results_topic.split();
+        let crawl_results_sender = Arc::new(Mutex::new(crawl_results_sender));
+        self.crawl_results_sender = Some(crawl_results_sender.clone());
+        tracing::info!("✓ Subscribed to cyberfly-crawl-results-v1 topic");
+
         // Initialize unified gossip discovery (postcard + ed25519 signatures)
         // This is the only discovery mechanism - simple and secure
         let (mut improved_sender, mut improved_receiver) = GossipDiscoveryBuilder::new()
@@ -1220,6 +1265,9 @@ impl IrohNetwork {
         let mut inference_jobs_stream = inference_jobs_receiver;
         let mut inference_results_stream = inference_results_receiver;
         let mut compute_ads_stream = compute_ads_receiver;
+        let mut crawl_jobs_stream = crawl_jobs_receiver;
+        let mut crawl_results_stream = crawl_results_receiver;
+        let crawl_mesh = self.crawl_mesh.clone();
         
         // Heartbeat interval to prove the event loop is alive
         let mut heartbeat_interval = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -1433,6 +1481,90 @@ impl IrohNetwork {
                     } else {
                         tracing::debug!("IrohNetwork: outbound sync message broadcast completed");
                     }
+                }
+
+                // Handle inbound iroh-gossip crawl tasks & claims on `cyberfly-crawl-jobs-v1`
+                event_result = crawl_jobs_stream.next() => {
+                    ops_since_yield += 1;
+                    match event_result {
+                        Some(Ok(GossipEvent::Received(msg))) => {
+                            let from = msg.delivered_from;
+                            if from != node_id {
+                                discovered_peers
+                                    .entry(from)
+                                    .and_modify(|(ts, _addr)| *ts = chrono::Utc::now())
+                                    .or_insert((chrono::Utc::now(), None));
+                                if let Some(ref mesh) = crawl_mesh {
+                                    mesh.handle_job_gossip(&msg.content);
+                                }
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => {
+                            tracing::error!("Error reading crawl-jobs stream: {}", e);
+                        }
+                        None => {
+                            tracing::warn!("Crawl-jobs stream ended");
+                        }
+                    }
+                }
+
+                // Handle inbound signed crawl results on `cyberfly-crawl-results-v1`
+                event_result = crawl_results_stream.next() => {
+                    ops_since_yield += 1;
+                    match event_result {
+                        Some(Ok(GossipEvent::Received(msg))) => {
+                            let from = msg.delivered_from;
+                            if from != node_id {
+                                discovered_peers
+                                    .entry(from)
+                                    .and_modify(|(ts, _addr)| *ts = chrono::Utc::now())
+                                    .or_insert((chrono::Utc::now(), None));
+                                if let Some(ref mesh) = crawl_mesh {
+                                    mesh.handle_result_gossip(&msg.content);
+                                }
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => {
+                            tracing::error!("Error reading crawl-results stream: {}", e);
+                        }
+                        None => {
+                            tracing::warn!("Crawl-results stream ended");
+                        }
+                    }
+                }
+
+                // Broadcast outbound crawl offers/claims onto `cyberfly-crawl-jobs-v1`
+                Some(job_bytes) = async {
+                    if let Some(ref mut rx) = self.crawl_jobs_outbound_rx {
+                        rx.recv().await
+                    } else {
+                        None
+                    }
+                } => {
+                    let sender = crawl_jobs_sender.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = sender.lock().await.broadcast(job_bytes).await {
+                            tracing::warn!("Failed to broadcast crawl-jobs gossip message: {}", e);
+                        }
+                    });
+                }
+
+                // Broadcast outbound signed crawl results onto `cyberfly-crawl-results-v1`
+                Some(res_bytes) = async {
+                    if let Some(ref mut rx) = self.crawl_results_outbound_rx {
+                        rx.recv().await
+                    } else {
+                        None
+                    }
+                } => {
+                    let sender = crawl_results_sender.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = sender.lock().await.broadcast(res_bytes).await {
+                            tracing::warn!("Failed to broadcast crawl-results gossip message: {}", e);
+                        }
+                    });
                 }
             }
         }

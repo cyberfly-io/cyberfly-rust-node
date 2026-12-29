@@ -17,6 +17,7 @@ compute-firecracker = []
 legacy-mnn-ocr = ["dep:ocr-rs"]
 
 [dependencies]
+fs2 = "0.4.3"
 # Memory allocator - jemalloc significantly improves perf for multi-threaded workloads
 tikv-jemallocator = { version = "0.6", optional = true }
 # Async runtime (optimized features only)

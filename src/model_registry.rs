@@ -485,12 +485,20 @@ impl ModelRegistry {
     }
 
     fn seed_builtin_catalog(&self) -> Result<(), DbError> {
-        let tree = self.db.open_tree(MANIFEST_TREE)?;
-        if !tree.is_empty() {
-            return Ok(());
-        }
         for manifest in default_catalog() {
-            self.store_manifest_unchecked(&manifest)?;
+            match self.get_manifest(&manifest.model_id)? {
+                None => self.store_manifest_unchecked(&manifest)?,
+                Some(mut existing) if existing.model_id == "supertonic-3"
+                    && existing.revision == manifest.revision
+                    && existing.signature_hex.is_none()
+                    && existing.publisher_pubkey_hex.is_none()
+                    && existing.hardware.min_cpu_cores == 2 => {
+                        // The same pinned ONNX model has been verified on a single-core host.
+                        existing.hardware.min_cpu_cores = manifest.hardware.min_cpu_cores;
+                        self.store_manifest_unchecked(&existing)?;
+                    }
+                Some(_) => {}
+            }
         }
         Ok(())
     }
@@ -603,12 +611,12 @@ pub fn default_catalog() -> Vec<ModelManifest> {
     vec![
         ModelManifest {
             model_id: "gemma-4-e4b-it-qat".into(),
-            revision: "unsloth-ud-q4_k_xl".into(),
+            revision: "8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265".into(),
             quantization: "UD-Q4_K_XL".into(),
             target_platform: "desktop_server".into(),
             capabilities: ModelCapabilities {
                 model_id: "gemma-4-e4b-it-qat".into(),
-                revision: "unsloth-ud-q4_k_xl".into(),
+                revision: "8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265".into(),
                 family: ModelFamily::Llm,
                 backend: BackendKind::LlamaCpp,
                 supports_streaming: true,
@@ -634,9 +642,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
             files: vec![
                 ModelFileAsset {
                     relative_path: "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf".into(),
-                    download_url: "https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF/resolve/main/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf".into(),
+                    download_url: "https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF/resolve/8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf".into(),
                     size_bytes: gemma4_weights,
-                    sha256_hex: None,
+                    sha256_hex: Some("df0fd4ee07072c607c29a0a1cb4f98918426cca12f45a2776bdd6ee6d09a4de3".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -665,17 +673,42 @@ pub fn default_catalog() -> Vec<ModelManifest> {
             ],
             projector_compatibility: Some(CompatibilityConstraint {
                 required_architecture: Some("gemma4".into()),
-                required_parent_revision: Some("unsloth-ud-q4_k_xl".into()),
+                required_parent_revision: Some("8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265".into()),
                 notes: "Unsloth Gemma 4 E4B IT QAT multimodal projector".into(),
             }),
             speculative_compatibility: Some(CompatibilityConstraint {
                 required_architecture: Some("gemma4".into()),
-                required_parent_revision: Some("unsloth-ud-q4_k_xl".into()),
+                required_parent_revision: Some("8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265".into()),
                 notes: "Gemma 4 E4B MTP speculative asset; validate llama.cpp commit support before enabling".into(),
             }),
             publisher_pubkey_hex: None,
             signature_hex: None,
             created_at_ms: 0,
+        },
+        ModelManifest {
+            model_id: "smollm2-135m-instruct".into(),
+            revision: "09816acd5d99df7be770d85ea30822623dab342c".into(),
+            quantization: "Q4_K_M".into(),
+            target_platform: "desktop_server".into(),
+            capabilities: ModelCapabilities {
+                model_id: "smollm2-135m-instruct".into(), revision: "09816acd5d99df7be770d85ea30822623dab342c".into(),
+                family: ModelFamily::Llm, backend: BackendKind::LlamaCpp,
+                supports_streaming: true, supports_multimodal: false, supports_structured_json: false, supports_tool_calling: false,
+                max_context_tokens: Some(1024), embedding_dimensions: None, languages: vec!["en".into()],
+                voices: vec![], sample_rate_hz: None, license: "apache-2.0".into(),
+            },
+            hardware: HardwareRequirements {
+                min_ram_bytes: 105454432, estimated_kv_bytes: 192 * 1024 * 1024, min_vram_bytes: 0,
+                disk_bytes: 105454432, min_cpu_cores: 1, supports_cpu: true, supports_gpu: false,
+            },
+            files: vec![ModelFileAsset {
+                relative_path: "SmolLM2-135M-Instruct-Q4_K_M.gguf".into(),
+                download_url: "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_K_M.gguf".into(),
+                size_bytes: 105454432, sha256_hex: Some("2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d".into()),
+                blake3_hex: None, iroh_hash: None, required: true, role: "weights".into(),
+            }],
+            projector_compatibility: None, speculative_compatibility: None,
+            publisher_pubkey_hex: None, signature_hex: None, created_at_ms: 0,
         },
         ModelManifest {
             model_id: "embeddinggemma-2".into(),
@@ -998,12 +1031,12 @@ pub fn default_catalog() -> Vec<ModelManifest> {
         },
         ModelManifest {
             model_id: "supertonic-3".into(),
-            revision: "supertone-v3".into(),
+            revision: "3cadd1ee6394adea1bd021217a0e650ede09a323".into(),
             quantization: "FP32-ONNX".into(),
             target_platform: "desktop_server".into(),
             capabilities: ModelCapabilities {
                 model_id: "supertonic-3".into(),
-                revision: "supertone-v3".into(),
+                revision: "3cadd1ee6394adea1bd021217a0e650ede09a323".into(),
                 family: ModelFamily::Tts,
                 backend: BackendKind::SupertonicOnnx,
                 supports_streaming: true,
@@ -1021,7 +1054,7 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 .map(String::from)
                 .collect(),
                 voices: vec![
-                    "F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5",
+                    "M1", "F1",
                 ]
                 .into_iter()
                 .map(String::from)
@@ -1034,16 +1067,16 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 estimated_kv_bytes: 0,
                 min_vram_bytes: 0,
                 disk_bytes: 405_000_000,
-                min_cpu_cores: 2,
+                min_cpu_cores: 1,
                 supports_cpu: true,
                 supports_gpu: false,
             },
             files: vec![
                 ModelFileAsset {
                     relative_path: "onnx/duration_predictor.onnx".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/duration_predictor.onnx".into(),
-                    size_bytes: 3_700_147,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/onnx/duration_predictor.onnx".into(),
+                    size_bytes: 3700147,
+                    sha256_hex: Some("c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -1051,9 +1084,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 },
                 ModelFileAsset {
                     relative_path: "onnx/text_encoder.onnx".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/text_encoder.onnx".into(),
-                    size_bytes: 36_416_150,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/onnx/text_encoder.onnx".into(),
+                    size_bytes: 36416150,
+                    sha256_hex: Some("c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -1061,9 +1094,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 },
                 ModelFileAsset {
                     relative_path: "onnx/vector_estimator.onnx".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/vector_estimator.onnx".into(),
-                    size_bytes: 256_534_781,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/onnx/vector_estimator.onnx".into(),
+                    size_bytes: 256534781,
+                    sha256_hex: Some("883ac868ea0275ef0e991524dc64f16b3c0376efd7c320af6b53f5b780d7c61c".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -1071,9 +1104,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 },
                 ModelFileAsset {
                     relative_path: "onnx/vocoder.onnx".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/vocoder.onnx".into(),
-                    size_bytes: 101_424_195,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/onnx/vocoder.onnx".into(),
+                    size_bytes: 101424195,
+                    sha256_hex: Some("085de76dd8e8d5836d6ca66826601f615939218f90e519f70ee8a36ed2a4c4ba".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -1081,9 +1114,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 },
                 ModelFileAsset {
                     relative_path: "onnx/tts.json".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/tts.json".into(),
-                    size_bytes: 4_096,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/onnx/tts.json".into(),
+                    size_bytes: 8253,
+                    sha256_hex: Some("42078d3aef1cd43ab43021f3c54f47d2d75ceb4e75f627f118890128b06a0d09".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -1091,9 +1124,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 },
                 ModelFileAsset {
                     relative_path: "onnx/unicode_indexer.json".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/unicode_indexer.json".into(),
-                    size_bytes: 262_144,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/onnx/unicode_indexer.json".into(),
+                    size_bytes: 277676,
+                    sha256_hex: Some("9bf7346e43883a81f8645c81224f786d43c5b57f3641f6e7671a7d6c493cb24f".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -1101,9 +1134,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 },
                 ModelFileAsset {
                     relative_path: "voice_styles/M1.json".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/voice_styles/M1.json".into(),
-                    size_bytes: 32_768,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/voice_styles/M1.json".into(),
+                    size_bytes: 291748,
+                    sha256_hex: Some("e35604687f5d23694b8e91593a93eec0e4eca6c0b02bb8ed69139ab2ea6b0a5b".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: true,
@@ -1111,9 +1144,9 @@ pub fn default_catalog() -> Vec<ModelManifest> {
                 },
                 ModelFileAsset {
                     relative_path: "voice_styles/F1.json".into(),
-                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/voice_styles/F1.json".into(),
-                    size_bytes: 32_768,
-                    sha256_hex: None,
+                    download_url: "https://huggingface.co/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/voice_styles/F1.json".into(),
+                    size_bytes: 292046,
+                    sha256_hex: Some("bbdec6ee00231c2c742ad05483df5334cab3b52fda3ba38e6a07059c4563dbc2".into()),
                     blake3_hex: None,
                     iroh_hash: None,
                     required: false,

@@ -80,6 +80,17 @@ pub struct HardwareRequirements {
 }
 
 impl HardwareRequirements {
+    pub fn fits_local_cpu(&self, config: &crate::config::Config) -> bool {
+        let (_, available) = crate::hardware::detect_ram();
+        let mut budget = available.saturating_sub(config.resources.reserved_system_ram_bytes);
+        if config.resources.max_ram_bytes > 0 {
+            budget = budget.min(config.resources.max_ram_bytes);
+        }
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        self.supports_cpu && cores >= self.min_cpu_cores as usize
+            && budget >= self.min_ram_bytes.saturating_add(self.estimated_kv_bytes)
+    }
+
     /// Check whether total available memory meets minimum weight + KV requirements.
     pub fn fits_memory(&self, available_ram_bytes: u64, available_vram_bytes: u64) -> bool {
         let needed = self.min_ram_bytes.saturating_add(self.estimated_kv_bytes);
@@ -584,7 +595,13 @@ pub async fn bootstrap_installed_backends(
             tracing::warn!(model = %manifest.model_id, %error, "Skipping model under current publisher policy");
             continue;
         }
-
+        if !manifest.hardware.fits_local_cpu(config) {
+            tracing::info!(model = %manifest.model_id, "Skipping CPU load outside the available resource budget");
+            continue;
+        }
+        if manifest.model_id == "smollm2-135m-instruct" && runtime.get_backend("gemma-4-e4b-it-qat").await.is_some() {
+            continue;
+        }
         let mut primary_file = installed.install_dir.clone();
         let mut aux_files = HashMap::new();
         for asset in &manifest.files {
@@ -611,8 +628,12 @@ pub async fn bootstrap_installed_backends(
             model_dir: installed.install_dir.clone(),
             primary_file,
             aux_files,
-            context_length: config.inference.llama.context_length,
-            threads: config.inference.llama.threads,
+            context_length: config.inference.llama.context_length.min(manifest.capabilities.max_context_tokens.unwrap_or(u32::MAX)),
+            threads: if config.inference.llama.threads == 0 {
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(8) as u32)
+            } else {
+                config.inference.llama.threads
+            },
             gpu_layers: config.inference.llama.gpu_layers,
             use_gpu: config.inference.llama.gpu_layers > 0 || config.inference.ocr.use_vulkan,
         };

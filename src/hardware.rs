@@ -161,7 +161,7 @@ fn detect_cpu() -> CpuProfile {
     }
 }
 
-fn detect_ram() -> (u64, u64) {
+pub(crate) fn detect_ram() -> (u64, u64) {
     #[cfg(target_os = "linux")]
     {
         if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
@@ -175,10 +175,17 @@ fn detect_ram() -> (u64, u64) {
                 }
             }
             if total_kb > 0 {
-                return (
-                    total_kb.saturating_mul(1024),
-                    avail_kb.max(total_kb / 4).saturating_mul(1024),
-                );
+                let mut available = avail_kb.saturating_mul(1024);
+                for (limit_path, used_path) in [
+                    ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+                    ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+                ] {
+                    let read = |path| std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok();
+                    if let (Some(limit), Some(used)) = (read(limit_path), read(used_path)) {
+                        available = available.min(limit.saturating_sub(used));
+                    }
+                }
+                return (total_kb.saturating_mul(1024), available);
             }
         }
     }

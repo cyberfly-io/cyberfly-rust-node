@@ -1,6 +1,8 @@
 mod api_v1;
 mod compute;
 mod config;
+mod crawl_worker;
+mod startup_model;
 mod crdt;
 mod crypto;
 mod distributed_scheduler;
@@ -344,13 +346,16 @@ async fn main() -> Result<()> {
         config.security.require_signed_models || !config.inference.trusted_publishers.is_empty(),
     )?);
     let runtime_manager = std::sync::Arc::new(inference_runtime::InferenceRuntimeManager::new());
-    let loaded_backends = inference_runtime::bootstrap_installed_backends(
-        &model_registry,
-        &runtime_manager,
-        &config,
-    )
-    .await;
-    tracing::info!(loaded_backends, "Initialized unified inference runtime backends from verified registry");
+    {
+        let registry = model_registry.clone();
+        let runtime = runtime_manager.clone();
+        let settings = config.clone();
+        tokio::spawn(async move {
+            let loaded = inference_runtime::bootstrap_installed_backends(&registry, &runtime, &settings).await;
+            tracing::info!(loaded, "Initialized installed inference backends");
+            startup_model::start(registry, runtime, settings);
+        });
+    }
 
     let ram_budget = if config.resources.max_ram_bytes > 0 {
         config.resources.max_ram_bytes
@@ -611,7 +616,14 @@ async fn main() -> Result<()> {
     network.attach_inference_scheduler(inference_scheduler.clone());
     // Attach decentralized compute & inference capability directory + local signed beacon
     network.attach_distributed_scheduler(dist_scheduler.clone(), local_compute_ad.clone());
-    tracing::info!("InferenceScheduler attached to network for job routing");
+    // Attach Qefro Intel distributed crawl mesh over Iroh Gossip
+    let crawl_signing_key = std::sync::Arc::new(ed25519_dalek::SigningKey::from_bytes(
+        &secret_key_clone.to_bytes(),
+    ));
+    let (crawl_mesh, crawl_jobs_rx, crawl_results_rx) =
+        crawl_worker::init_crawl_mesh(crawl_signing_key);
+    network.attach_crawl_mesh(crawl_mesh, crawl_jobs_rx, crawl_results_rx);
+    tracing::info!("InferenceScheduler + Iroh Gossip Crawl Mesh attached to network");
 
     // Create channel for worker to send results for gossip broadcast
     let (inference_result_tx, mut inference_result_rx) = tokio::sync::mpsc::unbounded_channel::<inference::InferenceResult>();
