@@ -9,8 +9,7 @@
 
 use crate::error::DbError;
 use crate::inference_runtime::tts_normalize::{
-    detect_dominant_language, encode_audio_bytes, normalize_cod_mixed_text,
-    segment_cod_mixed_scripts,
+    detect_dominant_language, encode_audio_bytes,
 };
 use crate::inference_runtime::{
     AudioOutputFormat, BackendHealth, BackendHealthState, BackendKind, HardwareRequirements,
@@ -25,7 +24,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::info;
-use unicode_normalization::UnicodeNormalization;
+
+
+#[cfg(feature = "inference-onnx")]
+#[path = "mithi_frontend.rs"]
+mod frontend;
 
 pub const MITHI_SAMPLE_RATE: u32 = 24_000;
 pub const MITHI_SUPPORTED_LANGS: &[&str] = &[
@@ -252,7 +255,7 @@ fn gelu_exact(x: f32) -> f32 {
     0.5 * x * (1.0 + erf_approx(x * std::f32::consts::FRAC_1_SQRT_2))
 }
 
-/// Deterministic Xorshift PRNG matching Mithi Tiny sampling.
+/// Deterministic Mulberry32 PRNG matching Mithi Tiny sampling.
 pub fn sample_logits_temp(logits: &[f32], temp: f32, rng_state: &mut u32) -> usize {
     let mut best = 0usize;
     for i in 1..logits.len() {
@@ -266,13 +269,13 @@ pub fn sample_logits_temp(logits: &[f32], temp: f32, rng_state: &mut u32) -> usi
     let mut probs = Vec::with_capacity(logits.len());
     let mut sum = 0.0f64;
     for &l in logits {
-        let p = ((l - logits[best]) / temp).exp() as f64;
+        let p = ((f64::from(l) - f64::from(logits[best])) / f64::from(temp)).exp();
         probs.push(p);
         sum += p;
     }
     *rng_state = rng_state.wrapping_add(0x6D2B79F5);
     let mut t = *rng_state;
-    t = t.wrapping_mul(t ^ (t >> 15) | 1);
+    t = (t ^ (t >> 15)).wrapping_mul(t | 1);
     t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t));
     let u = ((t ^ (t >> 14)) as f64 / 4294967296.0) * sum;
     let mut acc = 0.0f64;
@@ -351,6 +354,7 @@ struct MithiLoadedSessions {
     voices: HashMap<String, Vec<f32>>,
     heads: Vec<DepthHead>,
     d: usize,
+    tokenizer: frontend::Tokenizer,
     word_encoder: Option<ort::session::Session>,
     reader: ort::session::Session,
     writer_mem: ort::session::Session,
@@ -467,6 +471,10 @@ impl InferenceBackend for MithiOnnxEngine {
                 use ort::session::Session;
                 let build_sess = |file: &str| -> Result<Session, DbError> {
                     Session::builder()
+                        // The CPU optimizer inserts a QuantizeLinear with incompatible
+                        // signedness when loading the upstream opset-17 reader graph.
+                        .and_then(|b| b.with_intra_threads(spec.threads.max(1) as usize))
+                        .and_then(|b| b.with_optimization_level(ort::session::builder::GraphOptimizationLevel::Disable))
                         .and_then(|b| b.commit_from_file(dir.join(file)))
                         .map_err(|e| DbError::InternalError(format!("ORT load '{}' failed: {}", file, e)))
                 };
@@ -480,6 +488,7 @@ impl InferenceBackend for MithiOnnxEngine {
                     voices,
                     heads,
                     d: depth_meta.d,
+                    tokenizer: frontend::Tokenizer::load(&dir)?,
                     word_encoder,
                     reader: build_sess("reader.onnx")?,
                     writer_mem: build_sess("writer_mem.onnx")?,
@@ -583,8 +592,6 @@ impl InferenceBackend for MithiOnnxEngine {
                         lang
                     )));
                 }
-                let normalized_text = normalize_cod_mixed_text(&text, &lang);
-                let _segments = segment_cod_mixed_scripts(&normalized_text, &lang);
                 let _ = speed;
                 let _ = seed;
                 let _ = format;
@@ -606,42 +613,40 @@ impl InferenceBackend for MithiOnnxEngine {
                     })?;
                     let mut sess_guard = sess_mutex.lock().await;
                     let sess = &mut *sess_guard;
-                    let voice_key = if sess.voices.contains_key(&voice) {
-                        voice.clone()
-                    } else {
-                        "charvi".to_string()
-                    };
-                    let spk = sess
-                        .meta
-                        .voices
-                        .iter()
-                        .position(|v| v == &voice_key)
-                        .unwrap_or(0) as i64;
+                    let voice_key = voice;
+                    let spk = sess.meta.voices.iter().position(|v| v == &voice_key)
+                        .ok_or_else(|| DbError::InvalidData(format!("Unknown Mithi voice {voice_key}")))? as i64;
                     let li = sess
                         .meta
                         .writer_langs
                         .iter()
                         .position(|l| l == &lang)
                         .unwrap_or(0) as i64;
-                    let style_slice: Vec<f32> = sess.voices[&voice_key]
-                        .iter()
+                    let style_slice: Vec<f32> = sess.voices.get(&voice_key).and_then(|v| v.get(..128))
+                        .ok_or_else(|| DbError::InvalidData("Missing voice conditioning vector".into()))?.iter()
                         .take(128)
                         .copied()
                         .collect();
 
                     // Prepare word encoder character sequence using NFC word tokens
-                    let words: Vec<String> = normalized_text
-                        .split_whitespace()
-                        .map(|w| w.nfc().collect::<String>())
-                        .collect();
-                    let n_words = words.len().max(1);
-                    let d_word = sess.meta.word_dim.unwrap_or(192);
-                    let mut enc_ids = vec![16i64]; // space/BOS
-                    let mut tok_word = vec![-1isize];
-                    let mut w_vecs = vec![0.0f32; (n_words * 3) * d_word];
-                    let mut has_word = Vec::new();
-
-                    if let (Some(we_meta), Some(we_sess)) = (&sess.meta.word_encoder, &mut sess.word_encoder) {
+                    let piece = frontend::phonemes(&text, &lang)?;
+                    let normalized_text = piece.norm;
+                    let words = piece.words;
+                    // The BERT variant consumes these IDs. This pinned release uses
+                    // character word vectors and phoneme IDs for the reader instead.
+                    let _meaning_ids = sess.tokenizer.meaning_ids(&words)?;
+                    let n_words = words.len();
+                    let d_word = sess.meta.word_dim.ok_or_else(|| DbError::InvalidData("Missing word_dim".into()))?;
+                    let enc_ids = piece.ids;
+                    let tok_word = piece.owners;
+                    let mut w_vecs = vec![0.0f32; enc_ids.len() * d_word];
+                    let mut has_word = vec![false; enc_ids.len()];
+                    if enc_ids.len() > sess.meta.inference.max_phonemes_per_piece {
+                        return Err(DbError::InvalidData("Split text into shorter Mithi pieces".into()));
+                    }
+                    if n_words > 0 && n_words == piece.groups {
+                        let we_meta = sess.meta.word_encoder.as_ref().ok_or_else(|| DbError::InvalidData("Missing word encoder metadata".into()))?;
+                        let we_sess = sess.word_encoder.as_mut().ok_or_else(|| DbError::InvalidData("Missing word encoder".into()))?;
                         let mut char_map: HashMap<&str, i64> = HashMap::new();
                         for (idx, c) in we_meta.chars.iter().enumerate() {
                             char_map.insert(c.as_str(), idx as i64 + 2);
@@ -686,30 +691,13 @@ impl InferenceBackend for MithiOnnxEngine {
                             v.to_vec()
                         };
 
-                        for (wi, w) in words.iter().enumerate() {
-                            for ch in w.chars() {
-                                let cid = (ch as u32 % 160 + 20) as i64;
-                                enc_ids.push(cid);
-                                tok_word.push(wi as isize);
-                            }
-                            enc_ids.push(16);
-                            tok_word.push(-1);
+                        for (t, &owner) in tok_word.iter().enumerate() {
+                            has_word[t] = owner >= 0;
+                            let start = owner.max(0) as usize * d_word;
+                            let row = vec_data.get(start..start+d_word)
+                                .ok_or_else(|| DbError::InvalidData("Word vector index outside encoder output".into()))?;
+                            w_vecs[t*d_word..(t+1)*d_word].copy_from_slice(row);
                         }
-                        w_vecs.resize(enc_ids.len() * d_word, 0.0);
-                        has_word.resize(enc_ids.len(), false);
-                        for (t, &wi) in tok_word.iter().enumerate() {
-                            if wi >= 0 {
-                                has_word[t] = true;
-                                let src = (wi as usize) * d_word;
-                                if src + d_word <= vec_data.len() {
-                                    w_vecs[t * d_word..(t + 1) * d_word]
-                                        .copy_from_slice(&vec_data[src..src + d_word]);
-                                }
-                            }
-                        }
-                    } else {
-                        enc_ids.push(16);
-                        has_word = vec![false; enc_ids.len()];
                     }
 
                     let ne = enc_ids.len();
@@ -778,7 +766,9 @@ impl InferenceBackend for MithiOnnxEngine {
                     let mut prev_e3 = sess.meta.ref_e;
                     let mut rng = seed.unwrap_or(sess.meta.inference.seed) as u32;
 
-                    for (pos, &tok) in enc_ids.iter().enumerate() {
+                    if rng == 0 { rng = 2654435769; }
+                    let mut queue: std::collections::VecDeque<_> = enc_ids.iter().copied().enumerate().collect();
+                    while let Some((pos, tok)) = queue.pop_front() {
                         dec_ids.push(tok);
                         let hrow_arr = ndarray::Array3::from_shape_vec(
                             (1, 1, d_hidden),
@@ -852,6 +842,7 @@ impl InferenceBackend for MithiOnnxEngine {
                                     _ => c,
                                 }
                             };
+                            let val = if k == 12 && (tok == sess.meta.breath_id || !sess.meta.pause_ids.contains(&tok) || queue.is_empty()) { 0 } else { val };
                             row.push(val);
                             sess.heads[k].emb.add_row(&mut acc, val.max(0) as usize);
                         }
@@ -859,15 +850,22 @@ impl InferenceBackend for MithiOnnxEngine {
                             prev_p5 = row[8];
                         }
                         prev_e3 = row[11];
+                        if row[12] == 1 { queue.push_front((pos, sess.meta.breath_id)); }
                         rows.push(row);
                     }
 
                     let nd = dec_ids.len();
-                    let mut dur: Vec<usize> = rows.iter().map(|r| r[0].max(1) as usize).collect();
+                    let mut dur: Vec<usize> = rows.iter().map(|r| r[0].max(0) as usize).collect();
+                    let edge = sess.meta.inference.edge_max.max(0) as usize;
+                    dur[0] = dur[0].min(edge);
+                    dur[nd-1] = dur[nd-1].min(edge);
                     let spd = speed.clamp(0.25, 4.0);
                     if (spd - 1.0).abs() > 1e-3 {
+                        let mut carry = 0.0;
                         for d in &mut dur {
-                            *d = ((*d as f32) / spd).round().max(1.0) as usize;
+                            let scaled = *d as f64 / f64::from(spd) + carry;
+                            *d = scaled.round().max(0.0) as usize;
+                            carry = scaled - *d as f64;
                         }
                     }
                     let (mut f0, en) = decode_f0_and_energy(&dur, &rows, &sess.meta);

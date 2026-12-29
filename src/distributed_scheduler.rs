@@ -489,6 +489,12 @@ impl DistributedScheduler {
         }
     }
 
+    pub fn persistent_state_ready(&self) -> bool {
+        self.state_db.as_ref().is_some_and(|db| {
+            db.open_tree(PEER_SEQ_TREE).and_then(|tree| tree.first()).is_ok()
+        })
+    }
+
     /// Verify and ingest a remote `SignedAdvertisement` with monotonic sequence replay protection.
     pub fn ingest_signed_advertisement(
         &self,

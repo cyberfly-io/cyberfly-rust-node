@@ -569,6 +569,20 @@ impl ComputeVmManager {
         Ok(snapshot)
     }
 
+    pub fn host_ready(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "compute-firecracker"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = |p: &Path| resolve_executable_path(p)
+                .and_then(|p| p.metadata().ok()).is_some_and(|m| m.permissions().mode() & 0o111 != 0);
+            self.use_jailer && !self.approved_images.is_empty()
+                && executable(&self.jailer_bin) && executable(&self.firecracker_bin)
+                && std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok()
+        }
+        #[cfg(not(all(target_os = "linux", feature = "compute-firecracker")))]
+        { false }
+    }
+
     pub fn list_instances(&self) -> Vec<VmInstanceRecord> {
         self.instances.iter().map(|e| e.value().clone()).collect()
     }

@@ -33,3 +33,6 @@ enabled = false
 
 [compute]
 enabled = false
+
+[security]
+require_auth = true

@@ -2,7 +2,7 @@
 
 ## Overview
 
-This index provides quick navigation to all documentation for the advanced storage and filtering features implemented in the Cyberfly Rust Node.
+Use this index to find node operations, release evidence, and storage and filtering guides.
 
 ## Quick Links
 
@@ -27,6 +27,12 @@ This index provides quick navigation to all documentation for the advanced stora
 - **[NETWORK_RESILIENCE.md](NETWORK_RESILIENCE.md)** - Circuit breaker, reputation, bandwidth throttling
 - **[INDEXING.md](INDEXING.md)** - Secondary indexing system & memory management
 - **[SIGNATURE_AND_FILTERS.md](SIGNATURE_AND_FILTERS.md)** - Signature verification and filters
+
+### Production readiness and acceptance
+
+- [Release decision and platform checks](FINAL_PRODUCTION_READINESS_REPORT.md) covers native builds, distributed nodes, Firecracker, mobile, and the website.
+- [Production readiness tracker](PRODUCTION_READINESS_TRACKER.md) lists outstanding release work.
+- [Model intake and inference](REAL_MODEL_ACCEPTANCE_REPORT.md) includes the Mithi artifact digests and execution results.
 
 ## Features by Category
 
@@ -415,7 +421,7 @@ async fn test_json_filter() {
 ### Documentation
 
 - Read the guides in `docs/` directory
-- Check examples in `GRAPHQL_EXAMPLES.md`
+- Check examples in `../client-sdk/GRAPHQL_QUERY_MAPPING.md`
 - Review implementation in source files
 
 ### Issues
@@ -446,7 +452,7 @@ async fn test_json_filter() {
 - Stream queries with reverse range
 
 **Documentation:**
-- GRAPHQL_EXAMPLES.md
+- ../client-sdk/GRAPHQL_QUERY_MAPPING.md
 - docs/GET_ALL_STREAM.md
 - docs/ADVANCED_FILTERS.md
 - docs/STORAGE_IMPROVEMENTS.md

@@ -874,17 +874,12 @@ fn run_thread_confined_ocr_worker(
             if !cache.contains_key(&key) {
                 let load_res = (|| -> Result<ThreadNets, DbError> {
                     let load_net = |stem: &str| -> Result<ncnn_rust::Net, DbError> {
-                        let mut net = ncnn_rust::Net::new()
-                            .map_err(|e| DbError::InternalError(e.to_string()))?;
-                        let mut opts = ncnn_rust::Options::new();
-                        opts.set_num_threads(job.cfg.threads_per_worker.max(1) as i32);
-                        net.set_options(&opts)
-                            .map_err(|e| DbError::InternalError(e.to_string()))?;
                         let param = job.model_dir.join(format!("{}.param", stem));
                         let bin = job.model_dir.join(format!("{}.bin", stem));
-                        net.load(param.as_path(), bin.as_path())
-                            .map_err(|e| DbError::InternalError(format!("ncnn load {} failed: {}", stem, e)))?;
-                        Ok(net)
+                        ncnn_rust::Net::builder()
+                            .and_then(|builder| builder.threads(job.cfg.threads_per_worker.max(1)))
+                            .and_then(|builder| builder.load_files(&param, &bin))
+                            .map_err(|e| DbError::InternalError(format!("ncnn load {} failed: {}", stem, e)))
                     };
                     let keys_path = job.model_dir.join(spec.keys_file);
                     let raw_keys = std::fs::read_to_string(&keys_path)?;
@@ -927,19 +922,16 @@ fn run_thread_confined_ocr_worker(
                 let det_out = nets
                     .det
                     .infer(
-                        &[("input", ncnn_rust::Input::borrowed(&det_chw, &det_dims))],
+                        [("input", ncnn_rust::Input::borrowed(&det_chw, &det_dims))],
                         &["output"],
-                        ncnn_rust::TensorWidth::Fp32,
                     )
                     .map_err(|e| DbError::InternalError(format!("DBNet infer failed: {}", e)))?;
-                let det_mat = &det_out["output"];
+                let det_mat = &det_out[0];
                 let info = det_mat.info();
-                let prob_vals = det_mat
-                    .to_f32()
-                    .map_err(|e| DbError::InternalError(e.to_string()))?;
+                let prob_vals = &det_mat.values;
 
                 let boxes = extract_db_boxes(
-                    &prob_vals,
+                    prob_vals,
                     info.w.max(1) as usize,
                     info.h.max(1) as usize,
                     rgb.width(),
@@ -957,11 +949,11 @@ fn run_thread_confined_ocr_worker(
                         let resized_cls = angle_smart_resize(&crop);
                         let cls_chw = normalize_midpoint_bgr_chw(&resized_cls, 160, 80);
                         if let Ok(cls_out) = nets.cls.infer(
-                            &[("input", ncnn_rust::Input::borrowed(&cls_chw, &[160, 80, 3]))],
+                            [("input", ncnn_rust::Input::borrowed(&cls_chw, &[160, 80, 3]))],
                             &["output"],
-                            ncnn_rust::TensorWidth::Fp32,
                         ) {
-                            if let Ok(scores) = cls_out["output"].to_f32() {
+                            {
+                                let scores = &cls_out[0].values;
                                 if scores.len() >= 2 && scores[1] > scores[0] {
                                     rotated_180 = true;
                                     angle_score = scores[1];
@@ -979,18 +971,15 @@ fn run_thread_confined_ocr_worker(
                     let rec_out = nets
                         .rec
                         .infer(
-                            &[("input", ncnn_rust::Input::borrowed(&rec_chw, &[rec_w as usize, 48, 3]))],
+                            [("input", ncnn_rust::Input::borrowed(&rec_chw, &[rec_w as usize, 48, 3]))],
                             &["output"],
-                            ncnn_rust::TensorWidth::Fp32,
                         )
                         .map_err(|e| DbError::InternalError(format!("CRNN infer failed: {}", e)))?;
-                    let rec_mat = &rec_out["output"];
+                    let rec_mat = &rec_out[0];
                     let rinfo = rec_mat.info();
-                    let rvals = rec_mat
-                        .to_f32()
-                        .map_err(|e| DbError::InternalError(e.to_string()))?;
+                    let rvals = &rec_mat.values;
                     let (mut text, conf) = ctc_greedy_decode(
-                        &rvals,
+                        rvals,
                         rinfo.h.max(1) as usize,
                         rinfo.w.max(1) as usize,
                         &nets.keys,

@@ -58,16 +58,8 @@ pub fn authenticate_request(
     let presented = auth_header
         .and_then(|h| {
             let trimmed = h.trim();
-            trimmed
-                .strip_prefix("Bearer ")
-                .or_else(|| trimmed.strip_prefix("bearer "))
-                .or_else(|| {
-                    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-                        Some(&trimmed[7..])
-                    } else {
-                        None
-                    }
-                })
+            trimmed.get(..7).filter(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+                .and_then(|_| trimmed.get(7..))
         })
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
@@ -454,6 +446,7 @@ pub async fn fetch_remote_media_safely(
         .ok_or_else(|| DbError::NetworkError("DNS returned no usable addresses".into()))?;
 
     let client = reqwest::Client::builder()
+        .no_proxy()
         .resolve(&host, pinned_addr)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(timeout_secs.clamp(2, 60)))
@@ -621,4 +614,22 @@ mod tests {
         assert!(is_forbidden_ip("fc00::1".parse().unwrap()));
         assert!(!is_forbidden_ip("1.1.1.1".parse().unwrap()));
     }
+}
+
+/// Legacy storage and subscription operations share a global namespace.
+pub async fn guard_legacy_routes(
+    axum::extract::State((required, keys)): axum::extract::State<(bool, std::sync::Arc<Vec<String>>)>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if required {
+        let value = |name| request.headers().get::<&str>(name).and_then(|h| h.to_str().ok());
+        match authenticate_request(true, &keys, value("authorization"), value("x-api-key"), None) {
+            Ok(identity) if identity.is_admin => {}
+            Ok(_) => return axum::http::StatusCode::FORBIDDEN.into_response(),
+            Err(_) => return axum::http::StatusCode::UNAUTHORIZED.into_response(),
+        }
+    }
+    next.run(request).await
 }
