@@ -339,6 +339,17 @@ pub fn verify_node_submission(sub: &SubmitTaskBody) -> bool {
     verify_signature(&pk_bytes, msg.as_bytes(), &sig_bytes).is_ok()
 }
 
+fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn sha256_hex(input: &str) -> String {
     let mut h = Sha256::new();
     h.update(input.as_bytes());
@@ -626,7 +637,7 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
             .collect::<Vec<_>>()
             .join("\n");
         let body = resp.text().await.unwrap_or_default();
-        let head = &body[..body.len().min(140_000)];
+        let head = utf8_prefix(&body, 140_000);
 
         if let Some(cap) = pats.title.captures(head) {
             title = cap[1].split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
@@ -634,7 +645,7 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
         if let Some(cap) = pats.generator.captures(head) {
             generator = cap[1].trim().chars().take(80).collect();
         }
-        let blob = format!("{headers_str}\n{}", &head[..head.len().min(110_000)]);
+        let blob = format!("{headers_str}\n{}", utf8_prefix(head, 110_000));
         for (name, re) in &pats.techs {
             if re.is_match(&blob) {
                 detected.push((*name).to_string());
@@ -683,7 +694,7 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
             }
         }
 
-        let waf_blob = format!("{headers_str}\n{title}\n{}", &head[..head.len().min(10_000)]);
+        let waf_blob = format!("{headers_str}\n{title}\n{}", utf8_prefix(head, 10_000));
         let is_waf = matches!(status_code, 401 | 403 | 429 | 503) && pats.waf.is_match(&waf_blob);
         if is_waf {
             state = "live_waf_protected".into();
