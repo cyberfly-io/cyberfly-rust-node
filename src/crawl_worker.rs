@@ -185,7 +185,7 @@ pub fn init_crawl_mesh(
     let max_concurrent_tasks = std::env::var("CYBERFLY_CRAWL_MAX_TASKS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(1)
+        .unwrap_or(2)
         .clamp(1, 4);
 
     let mesh = Arc::new(CrawlMeshState {

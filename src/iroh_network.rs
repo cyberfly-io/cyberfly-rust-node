@@ -1271,6 +1271,8 @@ impl IrohNetwork {
         
         // Heartbeat interval to prove the event loop is alive
         let mut heartbeat_interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        let mut crawl_rejoin_interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        let crawl_bootstrap_peers = bootstrap_peers.clone();
         let mut event_count: u64 = 0;
         
         // Yield counter - yield to runtime periodically to prevent starvation
@@ -1289,6 +1291,31 @@ impl IrohNetwork {
                 _ = heartbeat_interval.tick() => {
                     tracing::info!("💓 Network event loop alive - processed {} events, {} active peers", 
                         event_count, discovered_peers.len());
+                }
+
+                // Periodically re-join discovered & bootstrap peers on the crawl gossip topics
+                // so HyParView overlays self-heal after relay/gateway reconnects.
+                _ = crawl_rejoin_interval.tick() => {
+                    let mut peer_set: std::collections::HashSet<EndpointId> =
+                        crawl_bootstrap_peers.iter().copied().collect();
+                    for entry in discovered_peers.iter() {
+                        peer_set.insert(*entry.key());
+                    }
+                    peer_set.remove(&node_id);
+                    let peers_to_join: Vec<EndpointId> = peer_set.into_iter().collect();
+                    if !peers_to_join.is_empty() {
+                        let jobs_s = crawl_jobs_sender.clone();
+                        let res_s = crawl_results_sender.clone();
+                        let count = peers_to_join.len();
+                        tokio::spawn(async move {
+                            if let Err(e) = jobs_s.lock().await.join_peers(peers_to_join.clone()).await {
+                                tracing::debug!("crawl-jobs join_peers({}) failed: {}", count, e);
+                            }
+                            if let Err(e) = res_s.lock().await.join_peers(peers_to_join).await {
+                                tracing::debug!("crawl-results join_peers({}) failed: {}", count, e);
+                            }
+                        });
+                    }
                 }
                 
                 // Handle gossip events from data topic
