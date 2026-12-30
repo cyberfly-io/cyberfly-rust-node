@@ -132,6 +132,18 @@ pub struct LiveAuditRow {
     pub whatsapp_phone: Option<String>,
     pub ad_pixels: Option<String>,
     pub social_links: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maps_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_lat_lng: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta_description: Option<String>,
     pub expired_check: Option<ExpiredDomainRow>,
 }
 
@@ -753,7 +765,11 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
                             has_chat_widget: Some("no".into()), chat_kinds: Some(String::new()),
                             chat_providers: Some(String::new()), widget_evidence: Some(String::new()),
                             email_source: Some(String::new()), whatsapp_phone: Some(String::new()),
-                            ad_pixels: Some(String::new()), social_links: Some(String::new()), expired_check: None,
+                            ad_pixels: Some(String::new()), social_links: Some(String::new()),
+                            business_address: Some(String::new()), business_city: Some(String::new()),
+                            business_country: Some(String::new()), maps_url: Some(String::new()),
+                            geo_lat_lng: Some(String::new()), meta_description: Some(String::new()),
+                            expired_check: None,
                         },
                         resolved_ips: None,
                     };
@@ -775,7 +791,11 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
                 has_chat_widget: Some("no".into()), chat_kinds: Some(String::new()),
                 chat_providers: Some(String::new()), widget_evidence: Some(String::new()),
                 email_source: Some(String::new()), whatsapp_phone: Some(String::new()),
-                ad_pixels: Some(String::new()), social_links: Some(String::new()), expired_check: None,
+                ad_pixels: Some(String::new()), social_links: Some(String::new()),
+                            business_address: Some(String::new()), business_city: Some(String::new()),
+                            business_country: Some(String::new()), maps_url: Some(String::new()),
+                            geo_lat_lng: Some(String::new()), meta_description: Some(String::new()),
+                            expired_check: None,
             },
             resolved_ips: None,
         };
@@ -800,6 +820,8 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
     let mut whatsapp_phone = String::new();
     let mut ad_pixels: Vec<String> = Vec::new();
     let mut social_links: Vec<String> = Vec::new();
+    let mut location = BusinessLocation::default();
+    let mut meta_description = String::new();
 
     let mut resp_opt = None;
     for scheme in ["https", "http"] {
@@ -907,6 +929,8 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
         }
 
         let waf_blob = format!("{headers_str}\n{title}\n{}", utf8_prefix(head, 10_000));
+        location = extract_business_location(head);
+        meta_description = extract_meta_description(head);
         let is_waf = matches!(status_code, 401 | 403 | 429 | 503) && pats.waf.is_match(&waf_blob);
         if is_waf {
             state = "live_waf_protected".into();
@@ -970,6 +994,12 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
             whatsapp_phone: Some(whatsapp_phone),
             ad_pixels: Some(ad_pixels.join(",")),
             social_links: Some(social_links.join(";")),
+            business_address: Some(location.address),
+            business_city: Some(location.city),
+            business_country: Some(location.country),
+            maps_url: Some(location.maps_url),
+            geo_lat_lng: Some(location.geo_lat_lng),
+            meta_description: Some(meta_description),
             expired_check,
         },
         resolved_ips: if resolved_ips.is_empty() { None } else { Some(resolved_ips) },
@@ -1274,6 +1304,213 @@ pub async fn crawl_task_handler(
     (StatusCode::OK, Json(json!(signed_response)))
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BusinessLocation {
+    pub address: String,
+    pub city: String,
+    pub country: String,
+    pub maps_url: String,
+    pub geo_lat_lng: String,
+}
+
+fn json_str(v: Option<&serde_json::Value>) -> String {
+    match v {
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::Object(map)) => map
+            .get("name")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn walk_jsonld_location(val: &serde_json::Value, out: &mut BusinessLocation, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    match val {
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                walk_jsonld_location(item, out, depth + 1);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(addr) = map.get("address") {
+                if let Some(obj) = addr.as_object() {
+                    if out.address.is_empty() {
+                        let street = json_str(obj.get("streetAddress"));
+                        let city = json_str(obj.get("addressLocality"));
+                        let region = json_str(obj.get("addressRegion"));
+                        let postal = json_str(obj.get("postalCode"));
+                        let country = json_str(obj.get("addressCountry"));
+                        let parts: Vec<String> = [street.as_str(), city.as_str(), region.as_str(), postal.as_str(), country.as_str()]
+                            .iter()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .collect();
+                        if !parts.is_empty() {
+                            out.address = parts.join(", ");
+                        }
+                        if out.city.is_empty() && !city.is_empty() {
+                            out.city = city;
+                        }
+                        if out.country.is_empty() && !country.is_empty() {
+                            out.country = if country.len() == 2 {
+                                country.to_uppercase()
+                            } else {
+                                country
+                            };
+                        }
+                    }
+                } else if let Some(s) = addr.as_str() {
+                    if out.address.is_empty() && !s.trim().is_empty() {
+                        out.address = s.trim().to_string();
+                    }
+                }
+            }
+            if let Some(geo) = map.get("geo").and_then(|g| g.as_object()) {
+                if out.geo_lat_lng.is_empty() {
+                    let lat = json_str(geo.get("latitude"));
+                    let lng = json_str(geo.get("longitude"));
+                    if !lat.is_empty() && !lng.is_empty() {
+                        out.geo_lat_lng = format!("{lat},{lng}");
+                    }
+                }
+            }
+            if out.maps_url.is_empty() {
+                if let Some(has_map) = map.get("hasMap").and_then(|v| v.as_str()) {
+                    let trimmed = has_map.trim();
+                    if trimmed.starts_with("https://") && trimmed.contains("map") {
+                        out.maps_url = trimmed.to_string();
+                    }
+                }
+            }
+            for k in ["@graph", "location", "mainEntity", "subOrganization", "department"] {
+                if let Some(sub) = map.get(k) {
+                    walk_jsonld_location(sub, out, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn extract_business_location(html: &str) -> BusinessLocation {
+    static LD_RE: OnceLock<Regex> = OnceLock::new();
+    static MAPS_RE: OnceLock<Regex> = OnceLock::new();
+    static COORDS_RE: OnceLock<Regex> = OnceLock::new();
+
+    let ld_re = LD_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<script[^>]*type=["']?application/ld\+json["']?[^>]*>(.*?)</script>"#)
+            .expect("valid ld+json regex")
+    });
+    let maps_re = MAPS_RE.get_or_init(|| {
+        Regex::new(r#"https?://(?:www\.|maps\.)?(?:google\.[a-z.]+/maps[^\s"'<>)]+|maps\.app\.goo\.gl/[^\s"'<>)]+|goo\.gl/maps/[^\s"'<>)]+)"#)
+            .expect("valid maps url regex")
+    });
+    let coords_re = COORDS_RE.get_or_init(|| {
+        Regex::new(r#"@(-?\d{1,3}\.\d+),(-?\d{1,3}\.\d+)"#).expect("valid coords regex")
+    });
+
+    let mut out = BusinessLocation::default();
+    let sample = utf8_prefix(html, 250_000);
+
+    for cap in ld_re.captures_iter(sample).take(8) {
+        let raw = cap[1].trim();
+        if raw.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+            walk_jsonld_location(&val, &mut out, 0);
+        }
+        if !out.address.is_empty() && !out.geo_lat_lng.is_empty() && !out.maps_url.is_empty() {
+            break;
+        }
+    }
+
+    if out.maps_url.is_empty() {
+        if let Some(m) = maps_re.find(sample) {
+            let url = m.as_str().trim_end_matches([',', ';', '.']);
+            out.maps_url = url.chars().take(280).collect();
+        }
+    }
+    if out.geo_lat_lng.is_empty() && !out.maps_url.is_empty() {
+        if let Some(c) = coords_re.captures(&out.maps_url) {
+            out.geo_lat_lng = format!("{},{}", &c[1], &c[2]);
+        }
+    }
+
+    out
+}
+
+fn decode_html_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+/// Extract a clean meta description only when its length meets Google Search snippet
+/// quality guidelines (non-trivial >= 50 chars, not keyword-stuffed <= 320 chars,
+/// trimmed on a word boundary to <= 160 chars).
+pub fn extract_meta_description(html: &str) -> String {
+    static META_NC_RE: OnceLock<Regex> = OnceLock::new();
+    static META_CN_RE: OnceLock<Regex> = OnceLock::new();
+    static OG_NC_RE: OnceLock<Regex> = OnceLock::new();
+    static OG_CN_RE: OnceLock<Regex> = OnceLock::new();
+
+    let meta_nc = META_NC_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<meta[^>]*name=["']?description["']?[^>]*content=["']([^"']+)["'][^>]*>"#)
+            .expect("valid meta nc")
+    });
+    let meta_cn = META_CN_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<meta[^>]*content=["']([^"']+)["'][^>]*name=["']?description["']?[^>]*>"#)
+            .expect("valid meta cn")
+    });
+    let og_nc = OG_NC_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<meta[^>]*property=["']?og:description["']?[^>]*content=["']([^"']+)["'][^>]*>"#)
+            .expect("valid og nc")
+    });
+    let og_cn = OG_CN_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<meta[^>]*content=["']([^"']+)["'][^>]*property=["']?og:description["']?[^>]*>"#)
+            .expect("valid og cn")
+    });
+
+    let sample = utf8_prefix(html, 80_000);
+    let raw = meta_nc
+        .captures(sample)
+        .or_else(|| meta_cn.captures(sample))
+        .or_else(|| og_nc.captures(sample))
+        .or_else(|| og_cn.captures(sample))
+        .map(|c| c[1].to_string())
+        .unwrap_or_default();
+
+    let cleaned = decode_html_entities(&raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let char_len = cleaned.chars().count();
+    if !(50..=320).contains(&char_len) {
+        return String::new();
+    }
+    if char_len <= 160 {
+        return cleaned;
+    }
+    let truncated: String = cleaned.chars().take(160).collect();
+    if let Some(pos) = truncated.rfind(' ') {
+        if pos >= 80 {
+            return format!("{}…", truncated[..pos].trim_end_matches([',', ';', '.']));
+        }
+    }
+    format!("{}…", truncated.trim_end())
+}
+
 /// Live node crawl-mesh status: `GET /v1/crawl/status`.
 pub async fn crawl_status_handler() -> impl IntoResponse {
     let whitelist: Vec<String> = whitelisted_coordinator_pubkeys().into_iter().collect();
@@ -1301,5 +1538,58 @@ pub async fn crawl_status_handler() -> impl IntoResponse {
                 "whitelisted_coordinators": whitelist,
             })),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_meta_description_enforces_google_snippet_length() {
+        let too_short = r#"<meta name="description" content="Welcome to our shop">"#;
+        assert_eq!(extract_meta_description(too_short), "");
+
+        let good = r#"<meta name="description" content="Sri Balaji Book Shop in Ramanathapuram offering school textbooks, Tamil novels, competitive exam guides, and stationery.">"#;
+        assert!(extract_meta_description(good).contains("Ramanathapuram"));
+        assert!(extract_meta_description(good).chars().count() <= 160);
+
+        let reversed_attr = r#"<meta content="Trusted independent bookstore in Ramanathapuram since 1984 with home delivery across Tamil Nadu." name="description">"#;
+        assert!(extract_meta_description(reversed_attr).starts_with("Trusted independent bookstore"));
+
+        let long_ok = format!(r#"<meta name="description" content="{}">"#, "book shop ramanathapuram ".repeat(9));
+        let trimmed = extract_meta_description(&long_ok);
+        assert!(!trimmed.is_empty() && trimmed.chars().count() <= 162);
+
+        let spam_wall = format!(r#"<meta name="description" content="{}">"#, "keyword ".repeat(60));
+        assert_eq!(extract_meta_description(&spam_wall), "");
+    }
+
+    #[test]
+    fn extract_business_location_parses_jsonld_and_maps_links() {
+        let html = r#"
+        <html><head>
+        <script type="application/ld+json">
+        {"@context":"https://schema.org","@graph":[
+          {"@type":"LocalBusiness","name":"Acme Coffee",
+           "address":{"@type":"PostalAddress","streetAddress":"123 Main St","addressLocality":"Austin","addressRegion":"TX","postalCode":"78701","addressCountry":"us"},
+           "geo":{"@type":"GeoCoordinates","latitude":30.2672,"longitude":-97.7431}}
+        ]}
+        </script>
+        </head><body><a href="https://www.google.com/maps/place/Acme/@30.2672,-97.7431,15z">Find us</a></body></html>"#;
+        let loc = extract_business_location(html);
+        assert_eq!(loc.address, "123 Main St, Austin, TX, 78701, us");
+        assert_eq!(loc.city, "Austin");
+        assert_eq!(loc.country, "US");
+        assert_eq!(loc.geo_lat_lng, "30.2672,-97.7431");
+        assert!(loc.maps_url.contains("google.com/maps/place/Acme"));
+
+        let maps_only = r#"<a href="https://maps.google.com/maps/@37.7749,-122.4194,14z">Map</a>"#;
+        let loc2 = extract_business_location(maps_only);
+        assert_eq!(loc2.geo_lat_lng, "37.7749,-122.4194");
+        assert!(loc2.address.is_empty());
+
+        let empty = extract_business_location("<html><body>Hello</body></html>");
+        assert_eq!(empty, BusinessLocation::default());
     }
 }
