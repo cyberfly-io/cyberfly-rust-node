@@ -53,9 +53,439 @@ const MULTI_PART_TLDS: &[&str] = &[
 ];
 
 const IGNORED_EMAIL_DOMAINS: &[&str] = &[
-    "example.com", "sentry.io", "wixpress.com", "w3.org", "schema.org",
+    "example.com", "test.com", "sentry.io", "wixpress.com", "w3.org", "schema.org",
     "googleusercontent.com", "gstatic.com", "googleapis.com",
 ];
+
+const MAX_CRAWL_BODY_BYTES: usize = 200_000;
+const MAX_SPA_JS_FILES: usize = 3;
+const MAX_SPA_JS_BYTES: usize = 250_000;
+const MAX_SPA_JS_TOTAL_BYTES: usize = 500_000;
+
+struct SpaPatterns {
+    root_mount: Regex,
+    noscript_js: Regex,
+    script_src: Regex,
+    modulepreload_hr: Regex,
+    modulepreload_rh: Regex,
+    strip_noise: Regex,
+    tags: Regex,
+    ga4_id: Regex,
+    legacy_ua_id: Regex,
+    aw_id: Regex,
+    js_overrides: Vec<(&'static str, Regex)>,
+}
+
+fn spa_patterns() -> &'static SpaPatterns {
+    static SP: OnceLock<SpaPatterns> = OnceLock::new();
+    SP.get_or_init(|| SpaPatterns {
+        root_mount: Regex::new(
+            r#"(?i)<div[^>]+id=["'](?:root|app|__next|__nuxt|___gatsby|svelte|q-app)["']|<app-root[\s>]|self\.__next_f\.push|__NEXT_DATA__|__NUXT__|__sveltekit_|__remixContext|/_next/static/|/_nuxt/|/_app/immutable/"#,
+        )
+        .unwrap(),
+        noscript_js: Regex::new(
+            r#"(?is)<noscript[^>]*>.*?(?:enable javascript|javascript (?:is )?required|without javascript).*?</noscript>"#,
+        )
+        .unwrap(),
+        script_src: Regex::new(r#"(?is)<script[^>]*\bsrc=["']([^"']+)["'][^>]*>"#).unwrap(),
+        modulepreload_hr: Regex::new(
+            r#"(?is)<link[^>]*\bhref=["']([^"']+)["'][^>]*\brel=["'][^"']*\bmodulepreload\b[^"']*["'][^>]*>"#,
+        )
+        .unwrap(),
+        modulepreload_rh: Regex::new(
+            r#"(?is)<link[^>]*\brel=["'][^"']*\bmodulepreload\b[^"']*["'][^>]*\bhref=["']([^"']+)["'][^>]*>"#,
+        )
+        .unwrap(),
+        strip_noise: Regex::new(r#"(?is)<(?:head|script|style|noscript)[^>]*>.*?</(?:head|script|style|noscript)>"#).unwrap(),
+        tags: Regex::new(r"(?s)<[^>]+>").unwrap(),
+        ga4_id: Regex::new(r"\bG-[A-Z0-9]{8,12}\b").unwrap(),
+        legacy_ua_id: Regex::new(r"\bUA-\d{4,10}-\d{1,4}\b").unwrap(),
+        aw_id: Regex::new(r"\bAW-\d{8,12}\b").unwrap(),
+        js_overrides: vec![
+            ("shopify", Regex::new(r"(?i)cdn\.shopify\.com|sdks\.shopifycdn\.com|shopify-checkout-api-token|Shopify\.theme|myshopify\.com").unwrap()),
+            ("woocommerce", Regex::new(r"(?i)/wp-content/plugins/woocommerce|wc_add_to_cart_params|woocommerce_params").unwrap()),
+            ("magento", Regex::new(r"(?i)Mage\.Cookies|/static/version\d+/frontend|requirejs-config\.js").unwrap()),
+            ("prestashop", Regex::new(r"(?i)/modules/ps_|var\s+prestashop\s*=").unwrap()),
+            ("opencart", Regex::new(r"(?i)catalog/view/theme|route=common/home|OCSESSID").unwrap()),
+            ("bigcommerce", Regex::new(r"(?i)cdn\d+\.bigcommerce\.com").unwrap()),
+            ("shopware", Regex::new(r"(?i)sw-csrf-token|/bundles/storefront/").unwrap()),
+            ("wordpress", Regex::new(r"(?i)/wp-content/|/wp-includes/|api\.w\.org/").unwrap()),
+            ("cloudflare", Regex::new(r"(?i)challenges\.cloudflare\.com").unwrap()),
+            ("aws-s3", Regex::new(r#"(?i)s3[^ \x27\x22]*\.amazonaws\.com/"#).unwrap()),
+            ("wix", Regex::new(r"(?i)static\.wixstatic\.com|parastorage\.com").unwrap()),
+            ("squarespace", Regex::new(r"(?i)static1\.squarespace\.com|squarespace-cdn\.com").unwrap()),
+            ("hubspot", Regex::new(r"(?i)js\.hs-scripts\.com|hsforms\.net").unwrap()),
+            ("sanity", Regex::new(r"(?i)cdn\.sanity\.io").unwrap()),
+            ("contentful", Regex::new(r"(?i)images\.ctfassets\.net").unwrap()),
+            ("umbraco", Regex::new(r"(?i)/Umbraco/Api").unwrap()),
+            ("sitecore", Regex::new(r"(?i)edge\.sitecorecloud\.io|SC_ANALYTICS_GLOBAL_COOKIE").unwrap()),
+            ("sentry", Regex::new(r"(?i)\.sentry-cdn\.com/|ingest\.(?:us\.|de\.)?sentry\.io").unwrap()),
+            ("ga4", Regex::new(r"(?i)googletagmanager\.com/gtag/js").unwrap()),
+            ("legacy-ua", Regex::new(r"(?i)google-analytics\.com/analytics\.js").unwrap()),
+            ("angular", Regex::new(r"(?i)_ngcontent-|ɵɵdefineComponent|@angular/core|ng-version=").unwrap()),
+            ("vite", Regex::new(r"(?i)/@vite/client|__vite_plugin_react_preamble_installed__|__vite__mapDeps|vite:preloadError").unwrap()),
+            ("supabase", Regex::new(r"(?i)\.supabase\.co|@supabase/supabase-js|cdn\.supabase\.com").unwrap()),
+            ("firebase", Regex::new(r"(?i)firebase(?:js/[\d.]+/|\.min\.js)|__FIREBASE_DEFAULTS__|firebaseio\.com|firebaseapp\.com").unwrap()),
+        ],
+    })
+}
+
+fn is_header_or_title_only_tech(name: &str) -> bool {
+    matches!(
+        name,
+        "vercel" | "netlify" | "railway" | "render" | "flyio" | "bunny" | "heroku" | "azure"
+            | "fastly" | "akamai" | "aws-cloudfront" | "github-pages" | "deno-deploy" | "imperva"
+            | "sucuri" | "nginx" | "openresty" | "caddy" | "varnish" | "litespeed" | "apache"
+            | "iis" | "tomcat" | "jetty" | "hono" | "rails" | "django" | "laravel" | "strapi"
+            | "directus" | "statamic" | "craft-cms" | "grafana" | "prometheus" | "kibana"
+            | "uptime-kuma" | "zabbix" | "jenkins" | "gitlab" | "harbor" | "argocd" | "rancher"
+            | "portainer" | "sonarqube" | "keycloak" | "jira" | "confluence" | "redmine"
+            | "metabase" | "superset" | "airflow" | "mlflow" | "jupyterhub" | "discourse"
+            | "mediawiki" | "phpmyadmin" | "adminer" | "rabbitmq" | "consul" | "nopcommerce"
+            | "shift4shop" | "vtex" | "docusaurus" | "gitbook" | "mkdocs" | "vitepress" | "ghost"
+            | "joomla" | "drupal" | "payload-cms" | "webflow" | "framer" | "astro"
+    )
+}
+
+fn apply_implied_techs(detected: &mut Vec<String>) {
+    const IMPLIES: &[(&str, &str)] = &[
+        ("woocommerce", "wordpress"),
+        ("wordfence", "wordpress"),
+        ("nextjs", "react"),
+        ("gatsby", "react"),
+        ("remix", "react"),
+        ("nuxtjs", "vue"),
+        ("livewire", "laravel"),
+        ("shopify-inbox", "shopify"),
+    ];
+    let mut additions: Vec<String> = Vec::new();
+    for (child, parent) in IMPLIES {
+        if detected.iter().any(|t| t == child)
+            && !detected.iter().any(|t| t == parent)
+            && !additions.iter().any(|t| t == parent)
+        {
+            additions.push((*parent).to_string());
+        }
+    }
+    detected.extend(additions);
+}
+
+fn append_bytes_capped(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> bool {
+    let remaining = max_bytes.saturating_sub(buf.len());
+    if remaining == 0 {
+        return true;
+    }
+    let take = chunk.len().min(remaining);
+    buf.extend_from_slice(&chunk[..take]);
+    buf.len() >= max_bytes
+}
+
+async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if append_bytes_capped(&mut buf, &chunk, max_bytes) {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn is_spa_html(html: &str) -> bool {
+    let sp = spa_patterns();
+    let sample = utf8_prefix(html, 100_000);
+    if !sp.script_src.is_match(sample)
+        && !sp.modulepreload_hr.is_match(sample)
+        && !sp.modulepreload_rh.is_match(sample)
+    {
+        return false;
+    }
+    if sp.root_mount.is_match(sample) || sp.noscript_js.is_match(sample) {
+        return true;
+    }
+    let low = sample.to_lowercase();
+    if !low.contains("type=\"module\"") && !low.contains("type='module'") {
+        return false;
+    }
+    let stripped = sp.strip_noise.replace_all(sample, " ");
+    let text = sp.tags.replace_all(&stripped, " ");
+    text.split_whitespace().map(str::len).sum::<usize>() < 400
+}
+
+fn is_skipped_js_asset(path_lower: &str) -> bool {
+    if [".map", ".css", ".json", ".png", ".jpg", ".jpeg", ".svg", ".webp", ".woff", ".woff2", ".ico"]
+        .iter()
+        .any(|ext| path_lower.ends_with(ext))
+    {
+        return true;
+    }
+    const SKIP_TOKENS: &[&str] = &[
+        "polyfill", "modernizr", "analytics.js", "gtag", "gtm.js", "fbevents", "jquery",
+        "bootstrap", "popper", "recaptcha", "hcaptcha", "turnstile", "cookiebot", "onetrust",
+    ];
+    SKIP_TOKENS.iter().any(|tok| path_lower.contains(tok))
+}
+
+fn is_priority_app_bundle(path_lower: &str) -> bool {
+    const PRIORITY_TOKENS: &[&str] = &[
+        "/_next/static/chunks/app/", "/_next/static/chunks/pages/", "/static/js/main",
+        "/assets/index", "/assets/app", "/assets/main", "/main", "/index",
+        "/app.", "/app-", "/bundle", "/entry", "/client",
+    ];
+    PRIORITY_TOKENS.iter().any(|tok| path_lower.contains(tok))
+}
+
+fn extract_spa_script_urls(html: &str, base_url: &str, root_domain: &str) -> Vec<String> {
+    let Ok(base) = reqwest::Url::parse(base_url) else {
+        return Vec::new();
+    };
+    let Some(base_host) = base.host_str().map(|h| h.to_lowercase()) else {
+        return Vec::new();
+    };
+    let base_bare = base_host.strip_prefix("www.").unwrap_or(&base_host);
+    let root_low = root_domain.trim().to_lowercase();
+    let sp = spa_patterns();
+    let sample = utf8_prefix(html, MAX_CRAWL_BODY_BYTES);
+
+    let mut raw_candidates = Vec::new();
+    for cap in sp.script_src.captures_iter(sample) {
+        raw_candidates.push(cap[1].trim().to_string());
+    }
+    for cap in sp.modulepreload_hr.captures_iter(sample) {
+        raw_candidates.push(cap[1].trim().to_string());
+    }
+    for cap in sp.modulepreload_rh.captures_iter(sample) {
+        raw_candidates.push(cap[1].trim().to_string());
+    }
+
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in raw_candidates {
+        if raw.is_empty() || raw.starts_with("data:") || raw.starts_with("javascript:") {
+            continue;
+        }
+        let Ok(resolved) = base.join(&raw) else { continue };
+        if !matches!(resolved.scheme(), "http" | "https") {
+            continue;
+        }
+        let Some(host) = resolved.host_str().map(|h| h.to_lowercase()) else { continue };
+        let host_bare = host.strip_prefix("www.").unwrap_or(&host);
+        let same_site = host_bare == base_bare
+            || (!root_low.is_empty()
+                && (host_bare == root_low || host_bare.ends_with(&format!(".{root_low}"))));
+        if !same_site {
+            continue;
+        }
+        let path_low = resolved.path().to_lowercase();
+        if is_skipped_js_asset(&path_low) {
+            continue;
+        }
+        let url_str = resolved.to_string();
+        if !seen.insert(url_str.clone()) {
+            continue;
+        }
+        if is_priority_app_bundle(&path_low) {
+            primary.push(url_str);
+        } else {
+            secondary.push(url_str);
+        }
+    }
+    primary.extend(secondary);
+    primary.truncate(MAX_SPA_JS_FILES);
+    primary
+}
+
+fn is_js_content_type(content_type: &str, url: &str) -> bool {
+    let ct = content_type.trim().to_lowercase();
+    if ct.contains("html") || ct.contains("image/") || ct.contains("font/") || ct.contains("css") {
+        return false;
+    }
+    if ct.contains("javascript") || ct.contains("ecmascript") {
+        return true;
+    }
+    if ct.is_empty() || ct.contains("text/plain") || ct.contains("octet-stream") {
+        let path = reqwest::Url::parse(url)
+            .ok()
+            .map(|u| u.path().to_lowercase())
+            .unwrap_or_else(|| url.to_lowercase());
+        return path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs");
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_js_bundle_content(
+    js_body: &str,
+    detected: &mut Vec<String>,
+    chat_kinds: &mut BTreeSet<String>,
+    chat_providers: &mut BTreeSet<String>,
+    has_chat_widget: &mut String,
+    ad_pixels: &mut Vec<String>,
+    whatsapp_phone: &mut String,
+    social_links: &mut Vec<String>,
+    seen_soc: &mut BTreeSet<String>,
+    emails_set: &mut BTreeSet<String>,
+    email_source: &mut String,
+) {
+    let pats = patterns();
+    let sp = spa_patterns();
+    let sample = utf8_prefix(js_body, MAX_SPA_JS_BYTES);
+
+    let mut push_tech = |name: &str| {
+        if !detected.iter().any(|t| t == name) {
+            detected.push(name.to_string());
+        }
+    };
+    for (name, re) in &pats.techs {
+        if is_header_or_title_only_tech(name) || sp.js_overrides.iter().any(|(ov, _)| ov == name) {
+            continue;
+        }
+        if re.is_match(sample) {
+            push_tech(name);
+        }
+    }
+    for (name, re) in &sp.js_overrides {
+        if re.is_match(sample) {
+            push_tech(name);
+        }
+    }
+    if sp.ga4_id.find_iter(sample).any(|m| m.as_str()[2..].bytes().any(|b| b.is_ascii_digit())) {
+        push_tech("ga4");
+    }
+    if sp.legacy_ua_id.is_match(sample) {
+        push_tech("legacy-ua");
+    }
+    apply_implied_techs(detected);
+
+    for (prov, kind, re) in &pats.chat_widgets {
+        let matched = if *prov == "floating-whatsapp" {
+            let low = sample.to_lowercase();
+            low.contains("whatsapp-chat-button") || (low.contains("elfsight") && low.contains("whatsapp"))
+        } else {
+            re.is_match(sample)
+        };
+        if matched {
+            chat_kinds.insert((*kind).to_string());
+            chat_providers.insert((*prov).to_string());
+            if *kind != "whatsapp_link" {
+                *has_chat_widget = "yes".into();
+            }
+        }
+    }
+    for (px, re) in &pats.ad_pixels {
+        let hit = if *px == "google-ads" {
+            sp.aw_id.is_match(sample) || sample.contains("googleadservices.com/pagead/conversion")
+        } else {
+            re.is_match(sample)
+        };
+        if hit && !ad_pixels.iter().any(|p| p == px) {
+            ad_pixels.push((*px).to_string());
+        }
+    }
+    if whatsapp_phone.is_empty() {
+        if let Some(cap) = pats.whatsapp_phone.captures(sample) {
+            *whatsapp_phone = format!("+{}", &cap[1]);
+        }
+    }
+    if social_links.len() < 4 {
+        for m in pats.social_links.find_iter(sample) {
+            let u = m.as_str().trim_end_matches('/').to_string();
+            if seen_soc.insert(u.to_lowercase()) {
+                social_links.push(u);
+                if social_links.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    if emails_set.is_empty() {
+        for m in pats.email.find_iter(utf8_prefix(sample, 150_000)) {
+            let em = m.as_str().to_lowercase().trim_matches('.').to_string();
+            if let Some((_, d)) = em.split_once('@') {
+                if !IGNORED_EMAIL_DOMAINS.contains(&d)
+                    && !em.ends_with(".png")
+                    && !em.ends_with(".jpg")
+                    && !em.ends_with(".svg")
+                    && !em.ends_with(".js")
+                    && !em.ends_with(".css")
+                {
+                    emails_set.insert(em);
+                    if emails_set.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+        }
+        if !emails_set.is_empty() {
+            *email_source = "js_bundle".to_string();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_and_scan_spa_js(
+    client: &reqwest::Client,
+    html: &str,
+    final_url: &str,
+    root_domain: &str,
+    detected: &mut Vec<String>,
+    chat_kinds: &mut BTreeSet<String>,
+    chat_providers: &mut BTreeSet<String>,
+    has_chat_widget: &mut String,
+    ad_pixels: &mut Vec<String>,
+    whatsapp_phone: &mut String,
+    social_links: &mut Vec<String>,
+    seen_soc: &mut BTreeSet<String>,
+    emails_set: &mut BTreeSet<String>,
+    email_source: &mut String,
+) {
+    if !is_spa_html(html) {
+        return;
+    }
+    let script_urls = extract_spa_script_urls(html, final_url, root_domain);
+    if script_urls.is_empty() {
+        return;
+    }
+    let mut total_bytes = 0usize;
+    for js_url in script_urls {
+        let remaining = MAX_SPA_JS_TOTAL_BYTES.saturating_sub(total_bytes);
+        if remaining < 1024 || !is_safe_callback_url(&js_url).await {
+            continue;
+        }
+        let Ok(jr) = client.get(&js_url).timeout(Duration::from_secs(5)).send().await else {
+            continue;
+        };
+        if !jr.status().is_success() {
+            continue;
+        }
+        let jct = jr
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !is_js_content_type(jct, jr.url().as_str()) {
+            continue;
+        }
+        let js_body = read_body_capped(jr, MAX_SPA_JS_BYTES.min(remaining)).await;
+        if js_body.is_empty() {
+            continue;
+        }
+        total_bytes += js_body.len();
+        scan_js_bundle_content(
+            &js_body,
+            detected,
+            chat_kinds,
+            chat_providers,
+            has_chat_widget,
+            ad_pixels,
+            whatsapp_phone,
+            social_links,
+            seen_soc,
+            emails_set,
+            email_source,
+        );
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrawlHostTarget {
@@ -822,6 +1252,7 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
     let mut social_links: Vec<String> = Vec::new();
     let mut location = BusinessLocation::default();
     let mut meta_description = String::new();
+    let mut email_source = String::new();
 
     let mut resp_opt = None;
     for scheme in ["https", "http"] {
@@ -850,7 +1281,7 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
             .map(|(k, v)| format!("{}: {}", k.as_str(), v.to_str().unwrap_or("")))
             .collect::<Vec<_>>()
             .join("\n");
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_body_capped(resp, MAX_CRAWL_BODY_BYTES).await;
         let head = utf8_prefix(&body, 140_000);
 
         if let Some(cap) = pats.title.captures(head) {
@@ -865,26 +1296,7 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
                 detected.push((*name).to_string());
             }
         }
-        const IMPLIES: &[(&str, &str)] = &[
-            ("woocommerce", "wordpress"),
-            ("wordfence", "wordpress"),
-            ("nextjs", "react"),
-            ("gatsby", "react"),
-            ("remix", "react"),
-            ("nuxtjs", "vue"),
-            ("livewire", "laravel"),
-            ("shopify-inbox", "shopify"),
-        ];
-        let mut implied_additions: Vec<String> = Vec::new();
-        for (child, parent) in IMPLIES {
-            if detected.iter().any(|t| t == child)
-                && !detected.iter().any(|t| t == parent)
-                && !implied_additions.iter().any(|t| t == parent)
-            {
-                implied_additions.push((*parent).to_string());
-            }
-        }
-        detected.extend(implied_additions);
+        apply_implied_techs(&mut detected);
         for (prov, kind, re) in &pats.chat_widgets {
             if re.is_match(&blob) {
                 chat_kinds.insert((*kind).to_string());
@@ -927,11 +1339,37 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
                 }
             }
         }
+        if !emails_set.is_empty() {
+            email_source = "homepage".to_string();
+        }
 
         let waf_blob = format!("{headers_str}\n{title}\n{}", utf8_prefix(head, 10_000));
         location = extract_business_location(head);
         meta_description = extract_meta_description(head);
         let is_waf = matches!(status_code, 401 | 403 | 429 | 503) && pats.waf.is_match(&waf_blob);
+        let is_parked = pats.parked.is_match(&waf_blob);
+        if status_code >= 200 && status_code < 400 && !is_waf && !is_parked {
+            let root_dom = parse_root_and_tld(&host)
+                .map(|(r, _)| r)
+                .unwrap_or_else(|| host.clone());
+            fetch_and_scan_spa_js(
+                client,
+                &body,
+                &final_url,
+                &root_dom,
+                &mut detected,
+                &mut chat_kinds,
+                &mut chat_providers,
+                &mut has_chat_widget,
+                &mut ad_pixels,
+                &mut whatsapp_phone,
+                &mut social_links,
+                &mut seen_soc,
+                &mut emails_set,
+                &mut email_source,
+            )
+            .await;
+        }
         if is_waf {
             state = "live_waf_protected".into();
         } else if status_code >= 500 {
@@ -939,7 +1377,7 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
             issues.push("BROKEN_5XX".into());
         } else if status_code >= 400 {
             state = "http_error".into();
-        } else if pats.parked.is_match(&waf_blob) {
+        } else if is_parked {
             state = "parked".into();
             issues.push("PARKED".into());
         } else {
@@ -966,7 +1404,6 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
     }
 
     let emails_str = emails_set.into_iter().collect::<Vec<_>>().join(",");
-    let email_source = if emails_str.is_empty() { "" } else { "homepage" }.to_string();
 
     NodeCrawlResult {
         audit: LiveAuditRow {
@@ -1591,5 +2028,72 @@ mod tests {
 
         let empty = extract_business_location("<html><body>Hello</body></html>");
         assert_eq!(empty, BusinessLocation::default());
+    }
+
+    #[test]
+    fn spa_js_detection_matches_signals_without_copy_false_positives() {
+        let vite_react = r#"<!doctype html><html><head><script type="module" src="/assets/index-abc123.js"></script></head><body><div id="root"></div></body></html>"#;
+        assert!(is_spa_html(vite_react));
+        let rich_ssr = format!(
+            r#"<html><body><main>{}</main><script src="/theme.js"></script></body></html>"#,
+            "High quality coffee beans roasted fresh daily in Austin Texas. ".repeat(15)
+        );
+        assert!(!is_spa_html(&rich_ssr));
+
+        let html = r#"<html><head>
+          <script src="https://cdn.shopify.com/s/files/theme.js"></script>
+          <script src="/assets/jquery-3.7.1.min.js"></script>
+          <script src="/assets/index-xyz.js"></script>
+          <link href="https://static.acme.org/assets/app-main.js" rel="modulepreload">
+          <script src="/assets/vendor-abc.js"></script>
+          <script src="/assets/index-xyz.js.map"></script>
+        </head><body><div id="root"></div></body></html>"#;
+        let urls = extract_spa_script_urls(html, "https://www.acme.org/", "acme.org");
+        assert_eq!(
+            urls,
+            vec![
+                "https://www.acme.org/assets/index-xyz.js",
+                "https://static.acme.org/assets/app-main.js",
+                "https://www.acme.org/assets/vendor-abc.js",
+            ]
+        );
+        assert!(!is_js_content_type("text/html; charset=utf-8", "https://a.com/assets/index.js"));
+        assert!(is_js_content_type("application/javascript", "https://a.com/app.js"));
+
+        let js = r#"
+          const copy = "Magento WooCommerce Shopify PrestaShop g-container G-ANALYTICS server: nginx aw-wrapper";
+          import "react-dom/client"; const v = "vite:preloadError";
+          const db = "https://xyz.supabase.co/rest/v1";
+          const pay = "https://js.stripe.com/v3";
+          const chat = "https://widget.intercom.io/widget/abc";
+          const ga = "G-AB12CD34EF";
+          const mail = "hello@acmespa.org";
+          const junk = "dev@test.com";
+        "#;
+        let mut detected = Vec::new();
+        let mut chat_kinds = BTreeSet::new();
+        let mut chat_providers = BTreeSet::new();
+        let mut has_chat = "no".to_string();
+        let mut pixels = Vec::new();
+        let mut wa_phone = String::new();
+        let mut social = Vec::new();
+        let mut seen_soc = BTreeSet::new();
+        let mut emails = BTreeSet::new();
+        let mut email_source = String::new();
+        scan_js_bundle_content(
+            js, &mut detected, &mut chat_kinds, &mut chat_providers,
+            &mut has_chat, &mut pixels, &mut wa_phone, &mut social,
+            &mut seen_soc, &mut emails, &mut email_source,
+        );
+        for expected in ["react", "vite", "supabase", "stripe", "ga4"] {
+            assert!(detected.contains(&expected.to_string()), "missing {expected} in {detected:?}");
+        }
+        for forbidden in ["magento", "woocommerce", "shopify", "prestashop", "nginx"] {
+            assert!(!detected.contains(&forbidden.to_string()), "false positive {forbidden} in {detected:?}");
+        }
+        assert!(chat_providers.contains("intercom"));
+        assert_eq!(has_chat, "yes");
+        assert!(emails.contains("hello@acmespa.org") && !emails.contains("dev@test.com"));
+        assert_eq!(email_source, "js_bundle");
     }
 }
