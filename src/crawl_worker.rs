@@ -597,6 +597,7 @@ pub struct CrawlMeshState {
     pub node_pubkey: String,
     pub active_tasks: AtomicUsize,
     pub max_concurrent_tasks: usize,
+    pub host_concurrency: usize,
     pub completed_tasks: AtomicU64,
     pub claimed_tasks: DashMap<String, String>,
     pub results_cache: DashMap<String, SubmitTaskBody>,
@@ -627,14 +628,20 @@ pub fn init_crawl_mesh(
     let max_concurrent_tasks = std::env::var("CYBERFLY_CRAWL_MAX_TASKS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(2)
-        .clamp(1, 4);
+        .unwrap_or(3)
+        .clamp(1, 8);
+    let host_concurrency = std::env::var("CYBERFLY_CRAWL_HOST_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(25)
+        .clamp(1, 50);
 
     let mesh = Arc::new(CrawlMeshState {
         signing_key,
         node_pubkey,
         active_tasks: AtomicUsize::new(0),
         max_concurrent_tasks,
+        host_concurrency,
         completed_tasks: AtomicU64::new(0),
         claimed_tasks: DashMap::new(),
         results_cache: DashMap::new(),
@@ -1012,8 +1019,8 @@ fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .default_headers(headers)
         .danger_accept_invalid_certs(true)
-        .timeout(Duration::from_secs(10))
-        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .expect("reqwest client")
@@ -1180,7 +1187,7 @@ async fn crawl_single(client: &reqwest::Client, target: CrawlHostTarget) -> Node
         || host.parse::<IpAddr>().is_ok();
     if !blocked {
         if let Ok(Ok(addrs)) =
-            tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host((host.as_str(), 443))).await
+            tokio::time::timeout(Duration::from_millis(2500), tokio::net::lookup_host((host.as_str(), 443))).await
         {
             let mut seen = BTreeSet::new();
             for a in addrs {
@@ -1596,7 +1603,7 @@ impl CrawlMeshState {
                         "🕷️ Free CyberFly node claimed iroh-gossip crawl task"
                     );
 
-                    let submission = execute_signed_task(&mesh.http_client, &mesh.signing_key, task, 10).await;
+                    let submission = execute_signed_task(&mesh.http_client, &mesh.signing_key, task, mesh.host_concurrency).await;
                     mesh.completed_tasks.fetch_add(1, Ordering::Relaxed);
                     mesh.results_cache.insert(task_id.clone(), submission.clone());
 
